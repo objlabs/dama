@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-export const schemaVersion = 11;
+export const schemaVersion = 12;
 
 export function migrateDatabase(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE');
@@ -118,6 +118,12 @@ export function migrateDatabase(db: DatabaseSync): void {
       );
       INSERT OR IGNORE INTO deployment_settings(id) VALUES(1);
     `);
+    if (version < 12) {
+      const columns = db.prepare('PRAGMA table_info(services)').all() as { name: string }[];
+      if (!columns.some(column => column.name === 'automaticPort')) {
+        db.exec('ALTER TABLE services ADD COLUMN automaticPort INTEGER NOT NULL DEFAULT 0 CHECK(automaticPort IN (0,1))');
+      }
+    }
     db.exec(`PRAGMA user_version = ${schemaVersion}`);
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }

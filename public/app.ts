@@ -70,7 +70,7 @@ function projectCards() {
 const languageNames: Record<Language, string> = { python: 'Python', rust: 'Rust', typescript: 'TypeScript' };
 function serviceTable() {
   if (!state.services.length) return empty('▦', '프로젝트에 서비스를 추가하세요', '같은 저장소에 있는 웹 앱, API, MCP를 서로 다른 서비스로 설정하세요.', state.projects.length ? 'service' : 'project', state.projects.length ? '서비스 추가' : '프로젝트 추가');
-  return `<div class="table-wrap"><table><thead><tr><th>프로젝트 / 서비스</th><th>빌드 설정</th><th>접속 경로 / 포트</th><th>작업</th></tr></thead><tbody>${state.services.map(item => `<tr><td><strong>${escape(item.name)}</strong><small>${escape(state.projects.find(p => p.id === item.projectId)?.name)} · ${languageNames[item.language]} · ${item.kind === 'mcp' ? 'MCP' : '앱'}</small></td><td><span class="endpoint">${escape(item.dockerfile)}</span><small>컨텍스트: ${escape(item.buildContext)}</small><small>소스: ${escape(item.sourcePath)}</small></td><td><span class="endpoint">${escape(item.basePath)}/</span><small>내부 포트 ${item.containerPort} · ${state.buildJobs.some(job => job.active && job.serviceId === item.id) ? '활성 배포 있음' : '미배포'}</small></td><td><div class="service-actions"><button class="text-button" data-plan="${item.id}">배포 계획</button><button class="text-button" data-edit="${item.id}">편집</button><button class="text-button danger" data-delete="services" data-id="${item.id}" data-name="${escape(item.name)}">삭제</button></div></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>프로젝트 / 서비스</th><th>빌드 설정</th><th>접속 경로 / 포트</th><th>작업</th></tr></thead><tbody>${state.services.map(item => `<tr><td><strong>${escape(item.name)}</strong><small>${escape(state.projects.find(p => p.id === item.projectId)?.name)} · ${languageNames[item.language]} · ${item.kind === 'mcp' ? 'MCP' : '앱'}</small></td><td><span class="endpoint">${escape(item.dockerfile)}</span><small>컨텍스트: ${escape(item.buildContext)}</small><small>소스: ${escape(item.sourcePath)}</small></td><td><span class="endpoint">${escape(item.basePath)}/</span><small>내부 포트 ${item.containerPort || '자동 확인'} · ${state.buildJobs.some(job => job.active && job.serviceId === item.id) ? '활성 배포 있음' : '미배포'}</small></td><td><div class="service-actions"><button class="text-button" data-plan="${item.id}">배포 계획</button><button class="text-button" data-edit="${item.id}">편집</button><button class="text-button danger" data-delete="services" data-id="${item.id}" data-name="${escape(item.name)}">삭제</button></div></td></tr>`).join('')}</tbody></table></div>`;
 }
 
 function buildQueue() {
@@ -479,8 +479,9 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
       + field('관리 화면에 표시할 이름', 'name', 'backend', true)
       + field('주소 끝에 붙일 단어 · 선택', 'routeSegment', 'api')
       + '<p class="field-note">예를 들어 api를 입력하면 프로젝트 주소 뒤에 /api/가 붙습니다. 비워 두면 프로젝트 주소를 그대로 사용합니다.</p><p id="service-address-preview" class="field-note endpoint" aria-live="polite"></p>'
+      + '<details class="deployment-guide"><summary>배포 전에 확인할 항목</summary><ul><li>Dockerfile이 없으면 Dama가 npm의 시작 스크립트와 잠금 파일, 또는 Python의 requirements.txt와 Procfile에서 빌드 방법을 찾습니다.</li><li>앱은 컨테이너 안에서 <code>0.0.0.0</code>으로 요청을 받습니다. 포트를 비우면 Dama가 이미지의 <code>PORT</code> 또는 <code>EXPOSE</code>에서 찾습니다.</li><li>상태 확인 경로를 비우면 Dama가 <code>/health</code>, <code>/healthz</code>, <code>/readyz</code>, <code>/health/ready</code>를 확인합니다.</li></ul></details>'
       + '<div class="field-row"><label>언어<select name="language" aria-label="언어"><option value="python">Python</option><option value="rust">Rust</option><option value="typescript">TypeScript</option></select></label><label>서비스 유형<select name="kind" aria-label="서비스 유형"><option value="app">애플리케이션</option><option value="mcp">MCP 서버</option></select></label></div>'
-      + field('소스 경로', 'sourcePath', 'apps/api', true) + field('Dockerfile 경로 · 저장소 루트 기준', 'dockerfile', 'apps/api/Dockerfile', true) + field('빌드 컨텍스트 · 저장소 루트 기준', 'buildContext', '.', true) + '<div class="field-row">' + field('컨테이너 내부 포트', 'containerPort', '8000', true, 'number') + field('상태 확인 경로 · 서비스 내부', 'healthPath', '/health', true) + '</div>' + field('변경 감지 경로 · 쉼표로 구분', 'watchPaths', 'apps/api/**, packages/shared/**') + `
+      + field('소스 경로', 'sourcePath', 'apps/api', true) + field('Dockerfile 경로 · 저장소 루트 기준', 'dockerfile', 'apps/api/Dockerfile', true) + field('빌드 컨텍스트 · 저장소 루트 기준', 'buildContext', '.', true) + '<div class="field-row">' + field('컨테이너 내부 포트', 'containerPort', '자동 확인', false, 'number') + field('상태 확인 경로', 'healthPath', '자동 확인') + '</div>' + field('변경 감지 경로 · 쉼표로 구분', 'watchPaths', 'apps/api/**, packages/shared/**') + `
       <div class="field-row">
         <label>호스트 포트 유형<select name="portClass"><option value="web">웹앱 · 3000–3999</option><option value="api">API · 4000–4999</option></select></label>
         <label>배포 환경<select name="environment"><option value="dev">dev</option><option value="test">test</option><option value="release">release</option></select></label>
@@ -492,8 +493,9 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
       <label id="test-command-field">test 검증 명령 (JSON 배열)<input name="verification" placeholder='["/app/verify"]' maxlength="8000"></label>
       <label class="checkbox-line"><input type="checkbox" name="portableImage"> test에서 검증한 동일 이미지로 release 배포</label>`;
     const item = state.services.find(item => item.id === serviceId);
-    const defaults = item ?? { name: '', projectId: projectId || state.projects[0]?.id || '', language: 'python', kind: 'app', sourcePath: '.', dockerfile: 'Dockerfile', buildContext: '.', containerPort: 8000, healthPath: '/health', routeSegment: '' };
-    for (const key of ['projectId','name','language','kind','sourcePath','dockerfile','buildContext','containerPort','healthPath','routeSegment'] as const) control(key).value = String(defaults[key]);
+    const defaults = item ?? { name: '', projectId: projectId || state.projects[0]?.id || '', language: 'python', kind: 'app', sourcePath: '.', dockerfile: 'Dockerfile', buildContext: '.', healthPath: '', routeSegment: '' };
+    for (const key of ['projectId','name','language','kind','sourcePath','dockerfile','buildContext','healthPath','routeSegment'] as const) control(key).value = defaults[key];
+    control('containerPort').value = item?.containerPort ? String(item.containerPort) : '';
     control('watchPaths').value = item?.watchPaths.join(', ') ?? '';
     const settings = item?.deployment;
     control('portClass').value = settings?.portClass ?? (item?.kind === 'mcp' || item?.name === 'api' || item?.name.endsWith('-api') || item?.routeSegment === 'api' ? 'api' : 'web');
@@ -646,6 +648,13 @@ document.addEventListener('click', async event => {
     try {
       lastPlan = await request<DeploymentPlan>(`/api/services/${button.dataset.plan}/deployment-plan`);
       $('#plan-output').textContent = JSON.stringify(lastPlan, null, 2);
+      const service = state.services.find(item => item.id === lastPlan?.serviceId);
+      $('#plan-build-source').textContent = service?.dockerfile === 'Dockerfile'
+        ? `Dockerfile 우선 · 없으면 ${service.sourcePath}에서 자동 생성`
+        : service ? `${service.dockerfile} · 빌드 컨텍스트 ${service.buildContext}` : '서비스 설정 확인';
+      $('#plan-listen-address').textContent = service?.containerPort ? `0.0.0.0:${service.containerPort}` : '이미지에서 자동 확인';
+      $('#plan-base-path').textContent = lastPlan.basePath;
+      $('#plan-health-path').textContent = lastPlan.healthCheck.detectPath ? '실행 후 자동 확인' : service?.healthPath ?? lastPlan.healthCheck.path;
       const form = $<HTMLFormElement>('#queue-build-form');
       form.reset();
       form.hidden = !lastPlan.source.repository;
@@ -703,7 +712,8 @@ $<HTMLFormElement>('#editor-form').addEventListener('submit', async event => {
     catch { $('#form-error').textContent = '마이그레이션과 검증 명령을 JSON 배열로 입력하세요.'; $('#form-error').hidden = false; return; }
     body.deployment = { portClass: body.portClass, environment: body.environment, databaseRef: body.databaseRef, storageRef: body.storageRef, redisRef: body.redisRef, migration, verification, portableImage: body.portableImage === 'on' };
     for (const key of ['portClass', 'environment', 'databaseRef', 'storageRef', 'redisRef', 'migration', 'verification', 'portableImage']) delete body[key];
-    body.containerPort = Number(body.containerPort);
+    if (String(body.containerPort ?? '').trim()) body.containerPort = Number(body.containerPort);
+    else delete body.containerPort;
     body.watchPaths = String(body.watchPaths ?? '').split(',').map(path => path.trim()).filter(Boolean);
   }
   const path = editorType === 'git-auth' ? `/api/projects/${editingGitProjectId}/git-auth` : editorType === 'service' ? (editingServiceId ? `/api/services/${editingServiceId}` : `/api/projects/${body.projectId}/services`) : editorType === 'project' ? '/api/projects' : editorType === 'mcp' ? '/api/mcps' : `/api/projects/${body.projectId}/bindings`;

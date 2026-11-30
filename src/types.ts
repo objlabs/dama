@@ -55,7 +55,7 @@ export interface ServiceInput {
   deployment?: ServiceDeployment;
 }
 export interface Service extends ServiceInput, Address { id: string; projectId: string; createdAt: string; updatedAt: string }
-export type ServiceRow = Omit<Service, keyof Address | 'watchPaths' | 'deployment'> & { watchPaths: string; deployment: string };
+export type ServiceRow = Omit<Service, keyof Address | 'watchPaths' | 'deployment'> & { watchPaths: string; deployment: string; automaticPort: number };
 export interface McpInput {
   name: string; source: 'external' | 'managed'; transport: 'streamable-http';
   endpoint: string; projectId: string | null; serviceId: string | null; credentialRef: string;
@@ -70,7 +70,7 @@ export interface Snapshot {
   bindings: Binding[]; events: Activity[]; buildJobs: BuildJobSummary[];
   capabilities: { deployment: boolean; mcpExecution: boolean; authentication: boolean };
 }
-export interface NginxRoute { projectId: string; routeSegment?: string; upstreamPort: number }
+export interface NginxRoute { projectId: string; routeSegment?: string; upstreamPort: number; stripPrefix?: boolean }
 export interface NginxManifest { routes: NginxRoute[]; domain?: string; tls?: { certificate?: string; privateKey?: string } }
 export type BuildStatus = 'queued' | 'running' | 'deployed' | 'failed';
 export interface BuildJobSummary {
@@ -82,6 +82,8 @@ export interface BuildJobSummary {
 export interface Release {
   projectId: string; routeSegment: string; upstreamPort: number;
   deploymentId: string; container: string; healthPath: string; image: string;
+  stripPrefix?: boolean;
+  upstreamHealthPath?: string;
 }
 export interface ClaimedBuild extends BuildJob {
   plan: DeploymentPlan | null;
@@ -96,7 +98,7 @@ export interface DeploymentPlan {
   basePath: string; defaultUrl: string;
   build: { cwd: 'repository-root'; argv: string[] };
   run: { argv: string[] }; discoverPort: { argv: string[] };
-  healthCheck: { path: string; origin: string; timeoutSeconds: number };
+  healthCheck: { path: string; origin: string; timeoutSeconds: number; detectPath?: boolean };
   nginxRoute: { projectId: string; routeSegment: string; upstreamPort: null };
   watchPaths: string[]; requirements: string[];
   settings?: ServiceDeployment;

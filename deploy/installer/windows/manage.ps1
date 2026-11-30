@@ -85,20 +85,8 @@ function Test-FreshDamaRunning {
     return @(($result.Message -split '\r?\n') | ForEach-Object { $_.Trim() }) -contains 'Dama'
 }
 
-function Test-VhdBackup {
-    param([string] $Path)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $stream = [IO.File]::OpenRead($Path)
-    try {
-        $signature = [byte[]]::new(8)
-        return ($stream.Read($signature, 0, $signature.Length) -eq $signature.Length) -and
-            ([Text.Encoding]::ASCII.GetString($signature) -ceq 'vhdxfile')
-    } finally {
-        $stream.Dispose()
-    }
-}
-
 function Backup-AndRemoveDamaStorage {
+    . (Join-Path $PSScriptRoot 'payload\scripts\windows-vhd-backup.ps1')
     $backupRecord = Join-Path $state 'fresh-backup.txt'
     $entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' |
         Where-Object { $_.GetValue('DistributionName') -eq 'Dama' }

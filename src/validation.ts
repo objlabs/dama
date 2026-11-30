@@ -117,9 +117,12 @@ export function serviceInput(body: JsonObject): ServiceInput {
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)) fail('관리 화면에 표시할 이름은 영문 소문자로 시작하고 소문자·숫자·하이픈을 사용하세요.');
   const routeSegment = text(body.routeSegment, '주소 끝에 붙일 단어', 63, true);
   if (routeSegment && !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(routeSegment)) fail('주소 끝에 붙일 단어는 api처럼 슬래시 없이 입력하세요. 영문 소문자로 시작하고 소문자·숫자·하이픈을 사용할 수 있습니다.');
-  if (typeof body.containerPort !== 'number' || !Number.isInteger(body.containerPort) || body.containerPort < 1 || body.containerPort > 65535) fail('컨테이너 포트는 1~65535 정수여야 합니다.');
-  const healthPath = text(body.healthPath ?? '/health', '상태 확인 경로', 500);
-  if (!/^\/(?:[a-zA-Z0-9_~.-]+\/?)*$/.test(healthPath) || healthPath.split('/').some(part => part === '.' || part === '..')) fail('상태 확인 경로는 /health 형식의 서비스 내부 경로여야 합니다.');
+  const containerPort = body.containerPort;
+  if (containerPort !== undefined && (typeof containerPort !== 'number' || !Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535)) {
+    fail('컨테이너 포트는 비워 두거나 1~65535 정수를 입력하세요.');
+  }
+  const healthPath = text(body.healthPath ?? '', '상태 확인 경로', 500, true);
+  if (healthPath && (!/^\/(?:[a-zA-Z0-9_~.-]+\/?)*$/.test(healthPath) || healthPath.split('/').some(part => part === '.' || part === '..'))) fail('상태 확인 경로는 /health 형식의 서비스 내부 경로여야 합니다.');
   const watchPaths = body.watchPaths ?? [];
   if (!Array.isArray(watchPaths) || watchPaths.length > 30) fail('변경 감지 경로는 최대 30개 배열이어야 합니다.');
   for (const path of watchPaths) {
@@ -131,7 +134,7 @@ export function serviceInput(body: JsonObject): ServiceInput {
     sourcePath: repositoryPath(body.sourcePath, '소스 경로'),
     dockerfile: repositoryPath(body.dockerfile, 'Dockerfile 경로', 'Dockerfile'),
     buildContext: repositoryPath(body.buildContext, '빌드 컨텍스트'),
-    containerPort: body.containerPort, routeSegment, healthPath, watchPaths,
+    containerPort: containerPort ?? 0, routeSegment, healthPath, watchPaths,
     ...(body.deployment === undefined ? {} : { deployment: serviceDeployment(body.deployment) })
   };
 }

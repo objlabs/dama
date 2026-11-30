@@ -14,7 +14,9 @@ $global:DamaTestWslHelp = '    --list <Options...>', '            --move <Locati
 $global:DamaTestRegistered = $false
 $global:DamaTestDistroStopped = $false
 $global:DamaTestTerminateRace = $false
+$global:DamaTestKeepRunning = $false
 $global:DamaTestSharingViolation = $false
+$global:DamaTestMoveSharingViolation = $false
 $global:DamaTestInvalidBackup = $false
 $global:DamaTestConflict = $false
 $global:DamaTestPasswordPrompts = 0
@@ -148,6 +150,7 @@ function wsl.exe {
         'WSL distribution is already stopped'
         return
     }
+    if ($arguments -contains '--terminate' -and -not $global:DamaTestKeepRunning) { $global:DamaTestDistroStopped=$true }
     if ($global:DamaTestRegistered -and $arguments -contains '--list' -and $arguments -notcontains '--running') { 'Dama' }
     if ($arguments -contains '--export') {
         if ($global:DamaTestExportFailure) {
@@ -168,6 +171,12 @@ function wsl.exe {
         Copy-Item -LiteralPath (Join-Path $global:DamaTestMoveSource 'ext4.vhdx') -Destination $arguments[2]
     }
     if ($arguments -contains '--move') {
+        if ($global:DamaTestMoveSharingViolation) {
+            $global:DamaTestMoveSharingViolation=$false
+            $global:LASTEXITCODE=8
+            '다른 프로세스가 파일을 사용 중이므로 프로세스가 액세스할 수 없습니다.'
+            return
+        }
         Move-Item -LiteralPath $global:DamaTestMoveSource -Destination $arguments[-1]
         $global:DamaTestMoveSource = $arguments[-1]
     }
@@ -209,7 +218,7 @@ try {
     $env:LOCALAPPDATA = "$fixture/local"
     $env:SystemRoot = "$fixture/windows"
     $env:DAMA_TEST_COMMANDS = "$fixture/commands"
-    foreach ($file in @('install-windows.ps1','start-windows.ps1','move-windows-storage.ps1')) {
+    foreach ($file in @('install-windows.ps1','start-windows.ps1','move-windows-storage.ps1','windows-vhd-backup.ps1')) {
         $source = Get-Content "$repository/scripts/$file" -Raw
         $tokens=$null; $parseErrors=$null
         [System.Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$parseErrors) > $null
@@ -309,8 +318,23 @@ try {
 
     $global:DamaTestWslHelp = @($global:DamaTestWslHelp, "            -`0-`0m`0o`0v`0e <Location>")
     $global:DamaTestWslHelpExitCode = 0
-    $global:DamaTestExportFailure=$true
+    $global:DamaTestKeepRunning=$true
+    $global:DamaTestDistroStopped=$false
     Set-Content (Join-Path $selectedStorage 'ext4.vhdx') 'vhdxfileDama test disk' -Encoding Ascii
+    Clear-Content $env:DAMA_TEST_COMMANDS
+    try {
+        & "$fixture/scripts/move-windows-storage.ps1"
+        throw 'Expected a running WSL distribution to block the move.'
+    } catch {
+        if ($_.Exception.Message -notlike 'The Dama WSL distribution is still running*') { throw }
+    }
+    if ((Get-Content $env:DAMA_TEST_COMMANDS -Raw) -match '--export\||--move\|') {
+        throw 'No backup or move is allowed while Dama WSL is running.'
+    }
+    'PASS storage move is blocked if WSL still reports running after termination'
+    $global:DamaTestKeepRunning=$false
+
+    $global:DamaTestExportFailure=$true
     Clear-Content $env:DAMA_TEST_COMMANDS
     $global:DamaTestEvents.Clear()
     try {
@@ -324,20 +348,45 @@ try {
         -not (Test-Path (Join-Path $selectedStorage 'ext4.vhdx'))) { throw 'Backup failure must preserve the old disk and resume Dama.' }
     'PASS backup failure leaves the disk in place and restarts Dama'
 
-    $global:DamaTestWslHelpExitCode = -1
     $global:DamaTestExportFailure=$false
+    $global:DamaTestInvalidBackup=$true
+    Clear-Content $env:DAMA_TEST_COMMANDS
+    $global:DamaTestEvents.Clear()
+    try {
+        & "$fixture/scripts/move-windows-storage.ps1"
+        throw 'Expected invalid VHDX backup to be rejected.'
+    } catch {
+        if ($_.Exception.Message -notlike 'WSL did not create a valid VHDX backup*') { throw }
+    }
+    if ((Get-Content $env:DAMA_TEST_COMMANDS -Raw) -match '--move\|' -or
+        $global:DamaTestEvents -notcontains 'start Dama-WSL' -or
+        -not (Test-Path (Join-Path $selectedStorage 'ext4.vhdx'))) { throw 'Invalid backup must preserve the old disk and resume Dama.' }
+    'PASS storage move rejects an invalid backup despite a successful WSL exit code'
+
+    $global:DamaTestWslHelpExitCode = -1
+    $global:DamaTestInvalidBackup=$false
+    $global:DamaTestSharingViolation=$true
+    $global:DamaTestMoveSharingViolation=$true
+    $global:DamaTestTerminateRace=$true
+    $global:DamaTestDistroStopped=$false
     Clear-Content $env:DAMA_TEST_COMMANDS
     $global:DamaTestEvents.Clear()
     & "$fixture/scripts/move-windows-storage.ps1"
     $commands = Get-Content $env:DAMA_TEST_COMMANDS -Raw
     $settings = Get-Content $settingsPath -Raw | ConvertFrom-Json
     if ($commands -notmatch '(?s)--terminate\|Dama.*--export\|Dama.*--manage\|Dama\|--move' -or
+        ([regex]::Matches($commands, '(?m)^--export\|Dama\|')).Count -ne 2 -or
+        ([regex]::Matches($commands, '(?m)^--manage\|Dama\|--move\|')).Count -ne 2 -or
         $settings.WslDirectory -ne $global:DamaTestMoveDestination -or
         $global:DamaTestEvents -notcontains 'start Dama-WSL') { throw 'Storage move did not verify, persist or restart as expected.' }
-    $backup = Get-ChildItem -LiteralPath "$fixture/WSL" -Recurse -Filter Dama.vhdx
-    if (-not $backup -or (Get-Content -LiteralPath $backup.FullName) -ne 'vhdxfileDama test disk') { throw 'The retained backup is invalid.' }
-    'PASS valid WSL help with exit code -1 allows backup, move, and verified restart'
+    $backups = Get-ChildItem -LiteralPath "$fixture/WSL" -Recurse -Filter Dama.vhdx
+    if (@($backups | Where-Object { (Get-Content -LiteralPath $_.FullName) -eq 'vhdxfileDama test disk' }).Count -ne 1) {
+        throw 'The valid backup was not retained.'
+    }
+    'PASS storage move handles an already stopped WSL and retries sharing violations at backup and move'
 
+    $global:DamaTestTerminateRace=$false
+    $global:DamaTestDistroStopped=$false
     $global:DamaTestRegistered=$true
     Clear-Content $env:DAMA_TEST_COMMANDS
     & "$fixture/scripts/install-windows.ps1" -Resume -Reinstall
@@ -353,6 +402,7 @@ try {
     $manager = $manager.Replace('Join-Path $env:SystemRoot ''System32\wsl.exe''', '''wsl.exe''')
     $manager = $manager.Replace('$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value', '$sid = "S-1-5-21-123"')
     New-Item -ItemType Directory "$fixture/payload/scripts" -Force > $null
+    Copy-Item "$fixture/scripts/windows-vhd-backup.ps1" "$fixture/payload/scripts/"
     Set-Content "$fixture/manage.ps1" $manager
     Set-Content "$fixture/payload/scripts/install-windows.ps1" '$global:DamaTestEvents.Add("fresh installer")'
     function Read-Host { return "$fixture/Fresh backup" }
@@ -387,6 +437,7 @@ try {
 
     $global:DamaTestInvalidBackup=$false
     $global:DamaTestTerminateRace=$true
+    $global:DamaTestDistroStopped=$false
     $global:DamaTestSharingViolation=$true
     Clear-Content $env:DAMA_TEST_COMMANDS
     & "$fixture/manage.ps1" -Action Fresh

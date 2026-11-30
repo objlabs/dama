@@ -15,6 +15,7 @@ import { requireLocalForgejo } from './forgejo.js';
 import { allocateHostPort } from './deployment-ports.js';
 import { databaseRuntime, migrationVersion } from './database-connections.js';
 import { sharedRuntime } from './shared-environment.js';
+import { BuildConfigurationError, generatedDockerfile } from './generated-dockerfile.js';
 
 const exec = promisify(execFile);
 const includeHeader = '# Managed by Dama deployment worker\n';
@@ -79,6 +80,59 @@ async function waitForHttp(origin: string, path: string, timeout: number, deploy
     if (Date.now() < end) await delay(250);
   } while (Date.now() < end);
   throw new Error(deploymentId ? 'Nginx에서 새 배포의 정상 응답을 확인하지 못했습니다.' : '컨테이너 상태 확인 시간이 초과되었습니다.');
+}
+
+class DeploymentRuntimeError extends Error {}
+
+async function discoverImagePort(image: string): Promise<string> {
+  const output = await command('docker', ['image', 'inspect', '--format',
+    '{{json .Config.ExposedPorts}}{{println}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "PORT"}}{{println .}}{{end}}{{end}}', image])
+    .catch(() => { throw new DeploymentRuntimeError('Docker 이미지에서 포트 설정을 읽을 수 없습니다.'); });
+  const [exposed, ...variables] = output.split(/\r?\n/);
+  const configured = variables.map(line => /^PORT=([1-9][0-9]{0,4})$/.exec(line)?.[1])
+    .find(port => port && Number(port) <= 65535);
+  if (configured) return `${configured}/tcp`;
+  const ports = Object.keys(JSON.parse(exposed) ?? {})
+    .filter(port => /^[1-9][0-9]{0,4}\/tcp$/.test(port) && Number(port.split('/')[0]) <= 65535);
+  if (ports.length === 1) return ports[0];
+  throw new DeploymentRuntimeError(ports.length
+    ? '이미지가 TCP 포트를 여러 개 공개합니다. 서비스의 컨테이너 내부 포트를 선택하세요.'
+    : '이미지의 PORT 또는 EXPOSE에서 포트를 찾지 못했습니다. 서비스의 컨테이너 내부 포트를 입력하세요.');
+}
+
+async function discoverAppRoute(origin: string, plan: DeploymentPlan): Promise<Pick<Release, 'healthPath' | 'upstreamHealthPath' | 'stripPrefix'>> {
+  const end = Date.now() + plan.healthCheck.timeoutSeconds * 1000;
+  const paths = plan.healthCheck.detectPath ? ['/health', '/healthz', '/readyz', '/health/ready'] : [plan.healthCheck.path.slice(plan.basePath.length)];
+  const responses = new Map<string, number>();
+  const status = async (path: string) => {
+    if (Date.now() >= end) return 0;
+    try {
+      const response = await fetch(origin + path, {
+        signal: AbortSignal.timeout(Math.min(2000, Math.max(1, end - Date.now()))),
+        redirect: 'manual', headers: { 'Cache-Control': 'no-cache' }
+      });
+      await response.body?.cancel();
+      responses.set(path, response.status);
+      return response.status;
+    } catch {
+      responses.set(path, 0);
+      return 0;
+    }
+  };
+  while (Date.now() < end) {
+    for (const path of paths) {
+      const healthPath = plan.basePath + path;
+      const prefixed = await status(healthPath);
+      if (prefixed >= 200 && prefixed < 300) return { healthPath };
+      if (prefixed === 404) {
+        const plain = await status(path);
+        if (plain >= 200 && plain < 300) return { healthPath, stripPrefix: true, upstreamHealthPath: path };
+      }
+    }
+    if (Date.now() < end) await delay(250);
+  }
+  const details = [...responses].map(([path, code]) => `${path} ${code ? `HTTP ${code}` : '응답 없음'}`).join(' · ');
+  throw new DeploymentRuntimeError(`앱의 상태 확인에 실패했습니다. ${details}`);
 }
 
 function includeText(releases: Release[]): string {
@@ -166,8 +220,31 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
       await command('git', ['-c', 'core.hooksPath=/dev/null', 'checkout', '--quiet', '--detach', sha], checkout);
       await rm(join(checkout, '.git'), { recursive: true });
       const buildArgs = plan.build.argv.slice(1);
-      await withinCheckout(checkout, buildArgs[buildArgs.indexOf('--file') + 1], false);
-      await withinCheckout(checkout, buildArgs.at(-1)!, true);
+      phase = '빌드 설정 확인';
+      const fileArg = buildArgs.indexOf('--file') + 1;
+      try {
+        await withinCheckout(checkout, buildArgs[fileArg], false);
+      } catch (error) {
+        if (buildArgs[fileArg] !== 'Dockerfile' || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        await withinCheckout(checkout, plan.source.sourcePath, true);
+        const source = join(checkout, plan.source.sourcePath);
+        const localDockerfile = join(plan.source.sourcePath, 'Dockerfile');
+        try {
+          await withinCheckout(checkout, localDockerfile, false);
+          buildArgs[fileArg] = localDockerfile;
+        } catch (missing) {
+          if ((missing as NodeJS.ErrnoException).code !== 'ENOENT') throw missing;
+          const { recipe, ignore } = await generatedDockerfile(source);
+          const staging = await mkdtemp(join(checkout, '.dama-build-recipe-'));
+          buildArgs[fileArg] = join(staging, 'Dockerfile');
+          buildArgs[buildArgs.length - 1] = source;
+          await writeFile(buildArgs[fileArg], recipe, { flag: 'wx' });
+          await writeFile(buildArgs[fileArg] + '.dockerignore', ignore, { flag: 'wx' });
+          log('소스 설정으로 임시 Dockerfile 생성');
+        }
+      }
+      const context = buildArgs.at(-1)!;
+      if (!isAbsolute(context)) await withinCheckout(checkout, context, true);
 
       phase = 'Docker 빌드';
       log(phase);
@@ -231,7 +308,10 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     const args = plan.run.argv.slice(1, -1);
     args[args.indexOf('--name') + 1] = container;
     const publishIndex = args.indexOf('--publish') + 1;
-    const containerPort = plan.discoverPort.argv.at(-1)!;
+    const portHint = plan.discoverPort.argv.at(-1)!;
+    const containerPort = portHint === '<image-port>/tcp' ? await discoverImagePort(image) : portHint;
+    const portEnv = args.indexOf('PORT=<image-port>');
+    if (portEnv !== -1) args[portEnv] = `PORT=${containerPort.split('/')[0]}`;
     if (settings) args.push('--env', `DAMA_ENVIRONMENT=${settings.environment}`);
     if (network) args.push('--network', network, ...environmentArgs(runtimeEnv));
     if (database) args.push('--env', 'DATABASE_RUN_MIGRATIONS=false');
@@ -254,11 +334,11 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     const port = await command('docker', ['port', container, containerPort]);
     if (port !== `127.0.0.1:${expectedPort}`) throw new Error('Docker의 루프백 포트 할당을 확인할 수 없습니다.');
     const upstreamPort = expectedPort;
-    await waitForHttp(`http://127.0.0.1:${upstreamPort}`, plan.healthCheck.path, plan.healthCheck.timeoutSeconds * 1000);
+    const appRoute = await discoverAppRoute(`http://127.0.0.1:${upstreamPort}`, plan);
 
     phase = 'Nginx 전환';
     log(phase);
-    const release: Release = { ...plan.nginxRoute, upstreamPort, container, healthPath: plan.healthCheck.path, deploymentId: job.id, image };
+    const release: Release = { ...plan.nginxRoute, upstreamPort, container, ...appRoute, deploymentId: job.id, image };
     candidate = release;
     const next = [...existing, { ...release, serviceId: job.serviceId }].sort((a, b) => a.serviceId.localeCompare(b.serviceId));
     if (await readInclude(config.include) !== before) throw new Error('빌드 도중 Nginx include가 변경되었습니다.');
@@ -291,7 +371,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
       }
     }
     if (attemptedRun) await removeCandidate(job.id).catch(() => log('실패한 컨테이너 정리를 확인하세요.'));
-    store.finishBuild(job.id, { error: `${phase} 실패` });
+    store.finishBuild(job.id, { error: error instanceof DeploymentRuntimeError || error instanceof BuildConfigurationError ? error.message : `${phase} 실패` });
     log(`${phase} 실패`);
     throw error;
   } finally {
@@ -332,7 +412,7 @@ async function inspectActiveRelease(release: Release): Promise<Release> {
   if (!container.State.Running || !Number.isInteger(port) || port < 1024 || port > 65535) {
     throw new Error(`실행 중인 컨테이너와 루프백 포트를 확인할 수 없습니다: ${release.container}`);
   }
-  await waitForHttp(`http://127.0.0.1:${port}`, release.healthPath, 30_000);
+  await waitForHttp(`http://127.0.0.1:${port}`, release.upstreamHealthPath ?? release.healthPath, 30_000);
   return { ...release, upstreamPort: port };
 }
 

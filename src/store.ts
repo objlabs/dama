@@ -64,9 +64,9 @@ export function createStore(path: string) {
   const getMcp = (id: string) => queryOne<Omit<McpServer, 'status'>>('SELECT * FROM mcps WHERE id = ?', id);
   const getService = (id: string) => queryOne<ServiceRow>('SELECT * FROM services WHERE id = ?', id);
   const formatService = (service: ServiceRow): Service => {
-    const { deployment, ...rest } = service;
+    const { deployment, automaticPort, ...rest } = service;
     const settings = JSON.parse(deployment) as Service['deployment'];
-    return { ...rest, ...(settings?.environment ? { deployment: settings } : {}),
+    return { ...rest, containerPort: automaticPort ? 0 : rest.containerPort, ...(settings?.environment ? { deployment: settings } : {}),
       watchPaths: JSON.parse(service.watchPaths) as string[], ...serviceAddress(service.projectId, service.routeSegment, getDeploymentDomain()) };
   };
   const withEvidence = <T extends { evidence: string | null }>(row: T) => ({
@@ -366,13 +366,13 @@ export function createStore(path: string) {
     createService(projectId: string, input: ServiceInput) { return transaction(() => {
       requireRecord(getProject(projectId));
       const record = { id: randomUUID(), projectId, ...input, createdAt: new Date().toISOString() };
-      db.prepare('INSERT INTO services(id,projectId,name,kind,language,sourcePath,dockerfile,buildContext,containerPort,routeSegment,healthPath,watchPaths,createdAt,updatedAt,deployment) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(record.id, projectId, input.name, input.kind, input.language, input.sourcePath, input.dockerfile, input.buildContext, input.containerPort, input.routeSegment, input.healthPath, JSON.stringify(input.watchPaths), record.createdAt, record.createdAt, JSON.stringify(input.deployment ?? {}));
+      db.prepare('INSERT INTO services(id,projectId,name,kind,language,sourcePath,dockerfile,buildContext,containerPort,routeSegment,healthPath,watchPaths,createdAt,updatedAt,deployment,automaticPort) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(record.id, projectId, input.name, input.kind, input.language, input.sourcePath, input.dockerfile, input.buildContext, input.containerPort || 8000, input.routeSegment, input.healthPath, JSON.stringify(input.watchPaths), record.createdAt, record.createdAt, JSON.stringify(input.deployment ?? {}), input.containerPort ? 0 : 1);
       event('service.created', record); return formatService(requireRecord(getService(record.id)));
     }); },
     updateService(id: string, input: ServiceInput) { return transaction(() => {
       const previous = requireRecord(getService(id));
       if (input.kind !== 'mcp' && db.prepare('SELECT id FROM mcps WHERE serviceId = ?').get(id)) throw new HttpError(409, 'MCP 등록에 사용 중인 서비스는 앱 유형으로 바꿀 수 없습니다.');
-      db.prepare('UPDATE services SET name=?,kind=?,language=?,sourcePath=?,dockerfile=?,buildContext=?,containerPort=?,routeSegment=?,healthPath=?,watchPaths=?,updatedAt=?,deployment=? WHERE id=?').run(input.name, input.kind, input.language, input.sourcePath, input.dockerfile, input.buildContext, input.containerPort, input.routeSegment, input.healthPath, JSON.stringify(input.watchPaths), new Date().toISOString(), JSON.stringify(input.deployment ?? JSON.parse(previous.deployment)), previous.id);
+      db.prepare('UPDATE services SET name=?,kind=?,language=?,sourcePath=?,dockerfile=?,buildContext=?,containerPort=?,routeSegment=?,healthPath=?,watchPaths=?,updatedAt=?,deployment=?,automaticPort=? WHERE id=?').run(input.name, input.kind, input.language, input.sourcePath, input.dockerfile, input.buildContext, input.containerPort || previous.containerPort, input.routeSegment, input.healthPath, JSON.stringify(input.watchPaths), new Date().toISOString(), JSON.stringify(input.deployment ?? JSON.parse(previous.deployment)), input.containerPort ? 0 : 1, previous.id);
       event('service.updated', { id, name: input.name }); return formatService(requireRecord(getService(id)));
     }); },
     bind(projectId: string, input: BindingInput) { return transaction(() => {

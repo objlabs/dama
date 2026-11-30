@@ -223,6 +223,22 @@ test('service paths, languages, health checks and route names are validated befo
   assert.equal((await api<Snapshot>('/api/state')).body.services.length, 0);
 });
 
+test('service port and health path can be discovered at deployment time', async t => {
+  const { api } = await setup(t);
+  const p = (await api<ProjectView>('/api/projects', 'POST', project)).body;
+  const { containerPort, healthPath, ...input } = service;
+  const created = await api<Service>(`/api/projects/${p.id}/services`, 'POST', input);
+  assert.equal(created.status, 201);
+  assert.equal(created.body.containerPort, 0);
+  const plan = await api<DeploymentPlan>(`/api/services/${created.body.id}/deployment-plan`);
+  assert.equal(plan.body.healthCheck.detectPath, true);
+  assert.equal(plan.body.discoverPort.argv.at(-1), '<image-port>/tcp');
+  const updated = await api<Service>(`/api/services/${created.body.id}`, 'PUT', { ...input, containerPort, healthPath });
+  assert.equal(updated.body.containerPort, containerPort);
+  const explicit = await api<DeploymentPlan>(`/api/services/${created.body.id}/deployment-plan`);
+  assert.equal(explicit.body.healthCheck.detectPath, undefined);
+});
+
 test('managed MCP can be provided by a service in an ordinary monorepo project', async t => {
   const { api } = await setup(t);
   const p = (await api<ProjectView>('/api/projects', 'POST', project)).body;

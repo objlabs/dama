@@ -129,6 +129,49 @@ esac
   assert.equal(failed?.evidence?.image, image);
   assert.ok(store.activeReleases().some(item => item.deploymentId === liveJob.id));
   assert.equal(store.snapshot().buildJobs.find(item => item.id === liveJob.id)?.hostPort, 4091);
+
+  await t.test('root-mounted images deploy with an inferred port and persisted upstream path', async t => {
+    const published = join(root, 'published-port');
+    await writeFile(join(bin, 'docker'), `#!/bin/sh
+case "$1" in
+  image)
+    case "$4" in
+      *ExposedPorts*) printf '%s\\n' '{"3003/tcp":{}}' 'PORT=3003';;
+      *) printf '%s\\n' '${image}';;
+    esac;;
+  run)
+    for arg do
+      case "$arg" in 127.0.0.1:*:3003/tcp) printf '%s\\n' "${'${arg%:3003/tcp}'}" > '${published}';; esac
+    done
+    test -s '${published}';;
+  port) cat '${published}';;
+  stop) ;;
+  ps) ;;
+  *) exit 91;;
+esac
+`, { mode: 0o700 });
+    store.updateService(release.id, { ...release, containerPort: 0, healthPath: '',
+      deployment: { ...release.deployment!, migration: [] } });
+    const next = store.enqueueBuild(release.id, commit, testJob.id);
+    const expectedPath = `/${p.id}/${release.routeSegment}/healthz`;
+    const seen: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (input: string) => {
+      const request = new URL(input);
+      seen.push(request.pathname);
+      if (request.port === '8810') {
+        const deploymentId = request.pathname === expectedPath ? next.id : testJob.id;
+        return new Response(null, { status: 200, headers: { 'X-Dama-Deployment': deploymentId } });
+      }
+      return new Response(null, { status: request.pathname === '/healthz' ? 200 : 404 });
+    });
+    assert.equal(await deployNext(store, { include, nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'http://127.0.0.1:8810' }), true);
+    const active = store.activeReleases().find(item => item.serviceId === release.id)!;
+    assert.equal(active.healthPath, expectedPath);
+    assert.equal(active.upstreamHealthPath, '/healthz');
+    assert.equal(active.stripPrefix, true);
+    assert.ok(seen.includes('/healthz'));
+    assert.match(await readFile(include, 'utf8'), new RegExp(`proxy_pass http://127\\.0\\.0\\.1:${active.upstreamPort}/;`));
+  });
 });
 
 test('shared resources reuse durable credentials and reject another project or environment', () => {

@@ -7,11 +7,43 @@ $ErrorActionPreference = 'Stop'
 $state = Join-Path $env:LOCALAPPDATA 'Dama\setup'
 $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
 $taskName = 'Dama-WSL'
+. (Join-Path $PSScriptRoot 'windows-vhd-backup.ps1')
 
 function Invoke-Wsl {
-    param([string] $Step, [string[]] $Arguments)
-    & $wsl @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "$Step failed (WSL exit code $LASTEXITCODE)." }
+    param([string] $Step, [string[]] $Arguments, [scriptblock] $RetrySharingViolation)
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        $output = & {
+            $ErrorActionPreference = 'Continue'
+            & $wsl @Arguments 2>&1
+        }
+        $exitCode = $LASTEXITCODE
+        $message = ($output -join "`n" -replace "`0", '').Trim()
+        if ($exitCode -eq 0) { return $message }
+        $sharingViolation = $message -match 'ERROR_(SHARING|LOCK)_VIOLATION|0x800700(20|21)|다른 프로세스가 파일을 사용|being used by another process'
+        if (-not $sharingViolation -or -not $RetrySharingViolation -or $attempt -eq 6) {
+            throw "$Step failed (WSL exit code $exitCode). $message"
+        }
+        Write-Host "[Dama] Waiting for WSL to release the disk ($attempt/5)."
+        Start-Sleep -Seconds 3
+        if (-not (& $RetrySharingViolation)) {
+            throw "$Step failed and could not be safely retried. $message"
+        }
+    }
+}
+
+function Wait-DamaDiskReleased {
+    param([string] $Path)
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        try {
+            $handle = [IO.File]::Open($Path, 'Open', 'Read', 'None')
+            $handle.Dispose()
+            return
+        } catch {
+            $errorCode = $_.Exception.GetBaseException().HResult -band 0xFFFF
+            if ($errorCode -notin @(32, 33) -or $attempt -eq 6) { throw }
+            Start-Sleep -Seconds 3
+        }
+    }
 }
 
 function Get-DamaStorage {
@@ -26,6 +58,18 @@ function Get-DamaStorage {
 function Test-DamaRunning {
     $running = Invoke-Wsl 'Checking running distributions' @('--list', '--running', '--quiet')
     return @(($running -join "`n" -replace "`0", '') -split '\r?\n' | ForEach-Object { $_.Trim() }) -contains 'Dama'
+}
+
+function Wait-DamaStopped {
+    param([string] $DiskPath)
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        if (-not (Test-DamaRunning)) {
+            Wait-DamaDiskReleased $DiskPath
+            if (-not (Test-DamaRunning)) { return }
+        }
+        if ($attempt -lt 6) { Start-Sleep -Seconds 3 }
+    }
+    throw 'The Dama WSL distribution is still running. Its disk was not moved.'
 }
 
 function Wait-DamaReady {
@@ -99,17 +143,39 @@ try {
             if ($task.State -eq 'Running') { Stop-ScheduledTask -TaskName $taskName }
         }
         if (Test-DamaRunning) {
-            Invoke-Wsl 'Stopping Dama services' @('-d', 'Dama', '-u', 'root', '--exec', 'systemctl', 'stop',
-                'nginx.service', 'dama-worker.service', 'dama.service', 'docker.socket', 'docker.service')
-            Invoke-Wsl 'Stopping the Dama distribution' @('--terminate', 'Dama')
+            try {
+                Invoke-Wsl 'Stopping Dama services' @('-d', 'Dama', '-u', 'root', '--exec', 'systemctl', 'stop',
+                    'nginx.service', 'dama-worker.service', 'dama.service', 'docker.socket', 'docker.service') | Out-Null
+                Invoke-Wsl 'Stopping the Dama distribution' @('--terminate', 'Dama') | Out-Null
+            } catch {
+                if (Test-DamaRunning) { throw }
+            }
         }
 
         Write-Host "[Dama] Backing up the WSL disk to $backup"
-        Invoke-Wsl 'Backing up the Dama distribution' @('--export', 'Dama', $backup, '--vhd')
-        if ((Get-Item -LiteralPath $backup).Length -le 0) { throw 'The backup file is empty.' }
+        Wait-DamaStopped $diskFile.FullName
+        Invoke-Wsl 'Backing up the Dama distribution' @('--export', 'Dama', $backup, '--vhd') {
+            if ((Get-DamaStorage) -ne $source) { return $false }
+            Wait-DamaStopped $diskFile.FullName
+            if (Test-Path -LiteralPath $backup -PathType Leaf) {
+                Wait-DamaDiskReleased $backup
+                Remove-Item -LiteralPath $backup
+            }
+            return $true
+        } | Out-Null
+        if (Test-Path -LiteralPath $backup -PathType Leaf) { Wait-DamaDiskReleased $backup }
+        if (-not (Test-VhdBackup $backup)) {
+            throw "WSL did not create a valid VHDX backup at $backup. The existing disk has been kept."
+        }
 
         Write-Host "[Dama] Moving the WSL disk to $destination"
-        Invoke-Wsl 'Moving the Dama distribution' @('--manage', 'Dama', '--move', $destination)
+        Wait-DamaStopped $diskFile.FullName
+        Invoke-Wsl 'Moving the Dama distribution' @('--manage', 'Dama', '--move', $destination) {
+            if ((Get-DamaStorage) -ne $source -or -not (Test-Path -LiteralPath $diskFile.FullName -PathType Leaf) -or
+                (Test-Path -LiteralPath $destination)) { return $false }
+            Wait-DamaStopped $diskFile.FullName
+            return $true
+        } | Out-Null
         if ((Get-DamaStorage) -ne $destination -or
             -not (Test-Path -LiteralPath (Join-Path $destination 'ext4.vhdx') -PathType Leaf)) {
             throw "WSL did not verify the new disk location. The backup is at $backup"
@@ -118,6 +184,10 @@ try {
         $settings | Add-Member -NotePropertyName WslDirectory -NotePropertyValue $destination -Force
         $settings | ConvertTo-Json | Set-Content -LiteralPath "$settingsPath.next" -Encoding UTF8
         [IO.File]::Replace("$settingsPath.next", $settingsPath, [NullString]::Value)
+    } catch {
+        $message = $_.Exception.GetBaseException().Message
+        if (Test-Path -LiteralPath $backup -PathType Leaf) { $message += " Backup file: $backup" }
+        throw $message
     } finally {
         if ($restart) {
             try {

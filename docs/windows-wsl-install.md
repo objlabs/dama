@@ -64,7 +64,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps
 
 최신 Windows Setup에서 기존 데이터를 재사용하도록 선택한 뒤, 시작 메뉴의 Dama를 연다. **6. Move Dama storage to another folder**를 선택하고 `F:\Docker\wsl\Dama`처럼 아직 존재하지 않는 폴더를 입력한다.
 
-Dama는 대상 드라이브의 여유 공간을 확인하고 서비스를 잠시 중지한 뒤, 새 폴더 옆에 백업을 남기고 WSL 디스크를 이동한다. 이전에 자동 시작을 사용 중이었다면 서비스를 다시 시작하고 대시보드와 HTTPS 응답을 확인한다. 화면에 새 경로와 백업 위치가 표시된다. [Microsoft WSL 이동 옵션](https://github.com/microsoft/WSL/blob/master/localization/strings/en-US/Resources.resw) · [Microsoft WSL 백업 옵션](https://learn.microsoft.com/en-us/windows/wsl/basic-commands#export-a-distribution)
+Dama는 대상 드라이브의 여유 공간을 확인하고 서비스를 잠시 중지한 뒤, 새 폴더 옆에 백업을 만들고 VHDX 형식을 확인한 뒤 WSL 디스크를 이동한다. 이전에 자동 시작을 사용 중이었다면 서비스를 다시 시작하고 대시보드와 HTTPS 응답을 확인한다. 화면에 새 경로와 백업 위치가 표시된다. [Microsoft WSL 이동 옵션](https://github.com/microsoft/WSL/blob/master/localization/strings/en-US/Resources.resw) · [Microsoft WSL 백업 옵션](https://learn.microsoft.com/en-us/windows/wsl/basic-commands#export-a-distribution)
 
 ## 기존 Dama 다시 설치
 
