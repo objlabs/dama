@@ -47,9 +47,18 @@ function Wait-DamaReady {
 
 $settingsPath = Join-Path $state 'settings.json'
 if (-not (Test-Path -LiteralPath (Join-Path $state 'installed'))) { throw 'Finish installing Dama first.' }
+
+# WSL can return -1 after printing valid help. Check the advertised option directly.
+$helpOutput = & $wsl --help
+$helpExitCode = $LASTEXITCODE
+$helpText = $helpOutput -join "`n" -replace "`0", ''
+if ($helpExitCode -notin @(0, -1) -or
+    ($helpExitCode -eq -1 -and $helpText -notmatch '(?m)^[ \t]*--(?:list|move)\b')) {
+    throw "Checking WSL move support failed (WSL exit code $helpExitCode)."
+}
+if ($helpText -notmatch '(?m)^[ \t]*--move\b') { throw 'This WSL version cannot move distributions. Update WSL and try again.' }
+
 $task = Get-ScheduledTask -TaskName $taskName
-$helpText = (Invoke-Wsl 'Checking WSL move support' @('--help')) -join "`n" -replace "`0", ''
-if ($helpText -notmatch '--move\b') { throw 'This WSL version cannot move distributions. Update WSL and try again.' }
 
 $source = Get-DamaStorage
 Write-Host "Current Dama WSL folder: $source"

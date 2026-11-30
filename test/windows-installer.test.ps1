@@ -9,6 +9,8 @@ $originalCommands = $env:DAMA_TEST_COMMANDS
 $global:DamaTestEvents = [Collections.Generic.List[string]]::new()
 $global:DamaTestPendingReboot = $true
 $global:DamaTestFailWsl = $false
+$global:DamaTestWslHelpExitCode = 0
+$global:DamaTestWslHelp = '    --list <Options...>', '            --move <Location>'
 $global:DamaTestRegistered = $false
 $global:DamaTestDistroStopped = $false
 $global:DamaTestTerminateRace = $false
@@ -134,7 +136,11 @@ function wsl.exe {
     if ($global:DamaTestFailWsl) { $global:LASTEXITCODE=7; return }
     Add-Content $env:DAMA_TEST_COMMANDS ($arguments -join '|')
     if ($arguments -contains 'wslpath') { '/mnt/c/Dama setup' }
-    if ($arguments -contains '--help') { '--move <Location>' }
+    if ($arguments -contains '--help') {
+        $global:LASTEXITCODE = $global:DamaTestWslHelpExitCode
+        $global:DamaTestWslHelp
+        return
+    }
     if ($arguments -contains '--running' -and -not $global:DamaTestDistroStopped) { 'Dama' }
     if ($arguments -contains '--terminate' -and $global:DamaTestTerminateRace) {
         $global:DamaTestDistroStopped=$true
@@ -208,14 +214,13 @@ try {
         $tokens=$null; $parseErrors=$null
         [System.Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$parseErrors) > $null
         if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+        $source = $source -replace '(?m)^#Requires -RunAsAdministrator\r?\n', ''
         if ($file -eq 'install-windows.ps1') {
-            $source = $source -replace '(?m)^#Requires.*\r?\n', ''
             $source = $source.Replace('$identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name', '$identity = "DamaTest"')
             $source = $source.Replace('$userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value', '$userSid = "S-1-5-21-123"')
             $source = $source.Replace("Join-Path $" + "env:SystemRoot 'System32\wsl.exe'", "'wsl.exe'")
         }
         if ($file -eq 'move-windows-storage.ps1') {
-            $source = $source -replace '(?m)^#Requires.*\r?\n', ''
             $source = $source.Replace('$userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value', '$userSid = "S-1-5-21-123"')
         }
         if ($env:OS -ne 'Windows_NT') { $source = $source.Replace("'^[A-Za-z]:\\'", "'^/'") }
@@ -287,6 +292,23 @@ try {
     $global:DamaTestRuntime=$false
     $global:DamaTestMoveSource=$selectedStorage
     $global:DamaTestMoveDestination=[IO.Path]::GetFullPath("$fixture/WSL/New location")
+    $global:DamaTestWslHelpExitCode = -1
+    $global:DamaTestWslHelp = '    --list <Options...>'
+    Clear-Content $env:DAMA_TEST_COMMANDS
+    $global:DamaTestEvents.Clear()
+    try {
+        & "$fixture/scripts/move-windows-storage.ps1"
+        throw 'Expected WSL without move support to be rejected.'
+    } catch {
+        if ($_.Exception.Message -notlike 'This WSL version cannot move distributions*') { throw }
+    }
+    if ((Get-Content $env:DAMA_TEST_COMMANDS -Raw).Trim() -ne '--help' -or $global:DamaTestEvents.Count) {
+        throw 'Unsupported WSL must leave the distribution and startup task alone.'
+    }
+    'PASS WSL help without --move stops before any storage or startup changes'
+
+    $global:DamaTestWslHelp = @($global:DamaTestWslHelp, "            -`0-`0m`0o`0v`0e <Location>")
+    $global:DamaTestWslHelpExitCode = 0
     $global:DamaTestExportFailure=$true
     Set-Content (Join-Path $selectedStorage 'ext4.vhdx') 'vhdxfileDama test disk' -Encoding Ascii
     Clear-Content $env:DAMA_TEST_COMMANDS
@@ -302,6 +324,7 @@ try {
         -not (Test-Path (Join-Path $selectedStorage 'ext4.vhdx'))) { throw 'Backup failure must preserve the old disk and resume Dama.' }
     'PASS backup failure leaves the disk in place and restarts Dama'
 
+    $global:DamaTestWslHelpExitCode = -1
     $global:DamaTestExportFailure=$false
     Clear-Content $env:DAMA_TEST_COMMANDS
     $global:DamaTestEvents.Clear()
@@ -313,7 +336,7 @@ try {
         $global:DamaTestEvents -notcontains 'start Dama-WSL') { throw 'Storage move did not verify, persist or restart as expected.' }
     $backup = Get-ChildItem -LiteralPath "$fixture/WSL" -Recurse -Filter Dama.vhdx
     if (-not $backup -or (Get-Content -LiteralPath $backup.FullName) -ne 'vhdxfileDama test disk') { throw 'The retained backup is invalid.' }
-    'PASS Dama backs up, moves, persists the new location and verifies restart'
+    'PASS valid WSL help with exit code -1 allows backup, move, and verified restart'
 
     $global:DamaTestRegistered=$true
     Clear-Content $env:DAMA_TEST_COMMANDS
