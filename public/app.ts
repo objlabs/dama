@@ -1,4 +1,4 @@
-import type { Snapshot, DeploymentPlan, Language, GitAuthSummary, DeployEnvironment, SharedKind, SharedResource, ForgejoStatus, ForgejoRepository, NginxState } from '../src/types.js';
+import type { Snapshot, DeploymentPlan, Language, GitAuthSummary, GitCommit, DeployEnvironment, SharedKind, SharedResource, ForgejoStatus, ForgejoRepository, NginxState } from '../src/types.js';
 type EditorType = 'project' | 'service' | 'mcp' | 'binding' | 'git-auth';
 type View = 'overview' | 'projects' | 'services' | 'mcps' | 'connections' | 'activity' | 'shared';
 let state: Snapshot = { deploymentDomain: { domain: '', editable: true }, projects: [], services: [], mcps: [], bindings: [], events: [], buildJobs: [], capabilities: { deployment: false, mcpExecution: false, authentication: false } };
@@ -297,11 +297,11 @@ async function changeNginx(path: string, method: string, data?: unknown, after?:
 }
 function sharedPanel() {
   if (!shared) return nginxPanel() + repositoryPanel() + '<p class="quiet">공용 환경 상태를 확인하고 있습니다.</p>';
-  const statusNames: Record<string, string> = { running: '실행 중', absent: '미설치', exited: '중지', starting: '시작 중', unhealthy: '상태 확인 필요', unknown: '연결 확인 필요' };
+  const statusNames: Record<string, string> = { running: '실행 중', absent: '미설치', exited: '중지', created: '생성됨', starting: '시작 중', restarting: '재시작 중', unhealthy: '상태 검사 실패', unknown: '연결 확인 필요' };
   const cards = shared.environments.map(item => `<article class="project-card">
     <h3>${item.environment}</h3>
     <ul class="shared-services">${item.services.map(service => `<li><strong>${sharedLabels[service.kind]}</strong><span>${escape(statusNames[service.status] ?? service.status)}</span></li>`).join('')}</ul>
-    <button class="button secondary" data-start-shared="${item.environment}" ${sharedBusy || item.services.every(service => service.status === 'running') ? 'disabled' : ''}>공용 환경 시작</button>
+    <button class="button secondary" data-start-shared="${item.environment}" ${sharedBusy ? 'disabled' : ''}>${item.services.every(service => service.status === 'running') ? '연결 확인' : '공용 환경 시작'}</button>
     <button class="button secondary" data-stop-shared="${item.environment}" ${sharedBusy || !item.services.some(service => ['running','starting','unhealthy'].includes(service.status)) ? 'disabled' : ''}>중지</button>
   </article>`).join('');
   const resourceName = (resource: SharedResource) => resource.kind === 'minio' ? resource.name.replaceAll('_', '-')
@@ -475,7 +475,12 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
     control('gitToken').required = true;
   }
   if (type === 'service') {
-    $('#form-fields').innerHTML = `<label>프로젝트<select name="projectId" required aria-label="프로젝트"><option value="">프로젝트 선택</option>${options(state.projects)}</select></label>` + field('서비스 이름', 'name', 'api', true) + '<div class="field-row"><label>언어<select name="language" aria-label="언어"><option value="python">Python</option><option value="rust">Rust</option><option value="typescript">TypeScript</option></select></label><label>서비스 유형<select name="kind" aria-label="서비스 유형"><option value="app">애플리케이션</option><option value="mcp">MCP 서버</option></select></label></div>' + field('소스 경로', 'sourcePath', 'apps/api', true) + field('Dockerfile 경로 · 저장소 루트 기준', 'dockerfile', 'apps/api/Dockerfile', true) + field('빌드 컨텍스트 · 저장소 루트 기준', 'buildContext', '.', true) + '<div class="field-row">' + field('컨테이너 내부 포트', 'containerPort', '8000', true, 'number') + field('상태 확인 경로 · 서비스 내부', 'healthPath', '/health', true) + '</div>' + field('접속 경로 이름 · 비우면 프로젝트 루트', 'routeSegment', 'api') + field('변경 감지 경로 · 쉼표로 구분', 'watchPaths', 'apps/api/**, packages/shared/**') + `
+    $('#form-fields').innerHTML = `<label>프로젝트<select name="projectId" required aria-label="프로젝트"><option value="">프로젝트 선택</option>${options(state.projects)}</select></label>`
+      + field('관리 화면에 표시할 이름', 'name', 'backend', true)
+      + field('주소 끝에 붙일 단어 · 선택', 'routeSegment', 'api')
+      + '<p class="field-note">예를 들어 api를 입력하면 프로젝트 주소 뒤에 /api/가 붙습니다. 비워 두면 프로젝트 주소를 그대로 사용합니다.</p><p id="service-address-preview" class="field-note endpoint" aria-live="polite"></p>'
+      + '<div class="field-row"><label>언어<select name="language" aria-label="언어"><option value="python">Python</option><option value="rust">Rust</option><option value="typescript">TypeScript</option></select></label><label>서비스 유형<select name="kind" aria-label="서비스 유형"><option value="app">애플리케이션</option><option value="mcp">MCP 서버</option></select></label></div>'
+      + field('소스 경로', 'sourcePath', 'apps/api', true) + field('Dockerfile 경로 · 저장소 루트 기준', 'dockerfile', 'apps/api/Dockerfile', true) + field('빌드 컨텍스트 · 저장소 루트 기준', 'buildContext', '.', true) + '<div class="field-row">' + field('컨테이너 내부 포트', 'containerPort', '8000', true, 'number') + field('상태 확인 경로 · 서비스 내부', 'healthPath', '/health', true) + '</div>' + field('변경 감지 경로 · 쉼표로 구분', 'watchPaths', 'apps/api/**, packages/shared/**') + `
       <div class="field-row">
         <label>호스트 포트 유형<select name="portClass"><option value="web">웹앱 · 3000–3999</option><option value="api">API · 4000–4999</option></select></label>
         <label>배포 환경<select name="environment"><option value="dev">dev</option><option value="test">test</option><option value="release">release</option></select></label>
@@ -498,6 +503,19 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
     $<HTMLInputElement>('[name=portableImage]').checked = settings?.portableImage ?? !item;
     const environmentSelect = control('environment');
     const projectSelect = control('projectId');
+    const routeInput = control('routeSegment');
+    const addressPreview = $('#service-address-preview');
+    const updateAddressPreview = () => {
+      const project = state.projects.find(project => project.id === projectSelect.value);
+      const route = routeInput.value.trim();
+      const address = project && (project.defaultUrl || project.basePath + '/');
+      addressPreview.textContent = address
+        ? `${project.defaultUrl ? '배포 후 접속 주소' : '배포 경로'} · ${address}${route ? route + '/' : ''}`
+        : '프로젝트를 선택하면 배포 주소가 표시됩니다.';
+    };
+    updateAddressPreview();
+    projectSelect.addEventListener('change', updateAddressPreview);
+    routeInput.addEventListener('input', updateAddressPreview);
     const boundSelectors = { postgres: control('databaseRef'), minio: control('storageRef'), redis: control('redisRef') };
     const currentRefs = { postgres: settings?.databaseRef, minio: settings?.storageRef, redis: settings?.redisRef };
     type Choice = { id: string; environment: DeployEnvironment; name?: string };
@@ -631,9 +649,10 @@ document.addEventListener('click', async event => {
       const form = $<HTMLFormElement>('#queue-build-form');
       form.reset();
       form.hidden = !lastPlan.source.repository;
-      configurePromotion(lastPlan);
+      const promotion = configurePromotion(lastPlan);
       $('#queue-build-error').hidden = true;
       $<HTMLDialogElement>('#plan-dialog').showModal();
+      if (!form.hidden && !promotion) void loadDeploymentCommits(lastPlan);
     } catch (error) { showError(error); }
   }
   if (button.hasAttribute('data-refresh')) await refresh().catch(showError);
@@ -697,31 +716,66 @@ $('#close-plan').onclick = () => $<HTMLDialogElement>('#plan-dialog').close();
 const queueBuildForm = $<HTMLFormElement>('#queue-build-form');
 function configurePromotion(plan: DeploymentPlan) {
   const select = $<HTMLSelectElement>('[name=promoteJobId]');
-  const sha = $<HTMLInputElement>('[name=commitSha]');
+  const commits = $<HTMLSelectElement>('[name=commitSha]');
+  const retry = $<HTMLButtonElement>('#reload-commits');
   const active = plan.settings?.environment === 'release' && plan.settings.portableImage;
   $('#promotion-label').hidden = !active;
+  $('#commit-label').hidden = !!active;
+  retry.hidden = !!active;
+  retry.disabled = false;
+  commits.disabled = !!active;
+  commits.required = !active;
+  commits.replaceChildren();
   select.disabled = !active;
   select.required = !!active;
-  sha.readOnly = !!active;
+  $<HTMLButtonElement>('#queue-build-submit').disabled = !active;
+  $('#queue-build-note').textContent = active ? 'test에서 검증한 이미지와 커밋으로 배포합니다.' : '';
   select.replaceChildren(new Option('test 이미지 선택', ''));
-  if (!active) return;
+  if (!active) return false;
   const jobs = state.buildJobs.filter(job => job.status === 'deployed' && job.evidence?.verifiedAt && state.services.some(service =>
     service.id === job.serviceId && service.projectId === plan.projectId && service.deployment?.environment === 'test' && service.deployment.portableImage));
   for (const job of jobs.reverse()) {
     const service = state.services.find(entry => entry.id === job.serviceId);
     select.add(new Option(`${service?.name} · ${job.commitSha.slice(0, 12)}`, job.id));
   }
+  return true;
 }
-$<HTMLSelectElement>('[name=promoteJobId]').addEventListener('change', event => {
-  const id = (event.target as HTMLSelectElement).value;
-  $<HTMLInputElement>('[name=commitSha]').value = state.buildJobs.find(job => job.id === id)?.commitSha ?? '';
-});
+async function loadDeploymentCommits(plan: DeploymentPlan) {
+  const commits = $<HTMLSelectElement>('[name=commitSha]');
+  const submit = $<HTMLButtonElement>('#queue-build-submit');
+  const retry = $<HTMLButtonElement>('#reload-commits');
+  const note = $('#queue-build-note');
+  const error = $('#queue-build-error');
+  const isCurrent = () => lastPlan === plan && $<HTMLDialogElement>('#plan-dialog').open;
+  submit.disabled = true;
+  retry.disabled = true;
+  error.hidden = true;
+  commits.replaceChildren(new Option('커밋을 불러오는 중…', ''));
+  note.textContent = `${plan.source.branch} 브랜치`;
+  try {
+    const items = await request<GitCommit[]>(`/api/services/${plan.serviceId}/commits`);
+    if (!isCurrent()) return;
+    commits.replaceChildren(...items.map(({ sha, subject }, index) =>
+      new Option(`${index === 0 ? '최신 · ' : ''}${subject || '제목 없음'} · ${sha.slice(0, 8)}`, sha)));
+    if (!items.length) commits.add(new Option('배포할 커밋이 없습니다', ''));
+    submit.disabled = !items.length;
+  } catch (reason) {
+    if (!isCurrent()) return;
+    commits.replaceChildren(new Option('커밋을 불러오지 못했습니다', ''));
+    error.textContent = errorMessage(reason);
+    error.hidden = false;
+  } finally {
+    if (isCurrent()) retry.disabled = false;
+  }
+}
+$('#reload-commits').onclick = () => { if (lastPlan) void loadDeploymentCommits(lastPlan); };
 queueBuildForm.addEventListener('submit', async event => {
   event.preventDefault();
   if (!lastPlan) return;
   const fields = new FormData(queueBuildForm);
-  const commitSha = fields.get('commitSha');
   const promoteJobId = fields.get('promoteJobId');
+  const commitSha = promoteJobId ? state.buildJobs.find(job => job.id === promoteJobId)?.commitSha : fields.get('commitSha');
+  if (!commitSha) return;
   const submit = $<HTMLButtonElement>('#queue-build-submit');
   const errorElement = $('#queue-build-error');
   errorElement.hidden = true;

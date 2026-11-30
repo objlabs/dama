@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStore } from './store.js';
 import { HttpError, projectInput, mcpInput, bindingInput, serviceInput, commitSha, deployEnvironment, sharedKind } from './validation.js';
 import { deploymentPlan } from './deployment-plan.js';
-import { checkGitAuth, gitAuthInput, gitRepository } from './git-auth.js';
+import { checkGitAuth, gitAuthInput, gitRepository, recentGitCommits } from './git-auth.js';
 import { listDatabaseConnections } from './database-connections.js';
 import { createSharedEnvironment, dashboardSharedDirectory } from './shared-environment.js';
 import { createForgejo, requireLocalForgejo } from './forgejo.js';
@@ -144,6 +144,12 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
       if (req.method === 'GET' && plan) {
         const item = store.getService(plan[1]);
         return json(200, deploymentPlan(store.getProject(item.projectId), item));
+      }
+      const serviceCommits = path.match(/^\/api\/services\/([\w-]+)\/commits$/);
+      if (req.method === 'GET' && serviceCommits) {
+        const { id, repository, branch } = store.getProject(store.getService(serviceCommits[1]).projectId);
+        if (!repository) throw new HttpError(400, '프로젝트에 Git 저장소를 먼저 등록하세요.');
+        return json(200, await recentGitCommits(repository, branch, store.getGitAuth(id, repository), await requireLocalForgejo(store, repository)));
       }
       const serviceBuilds = path.match(/^\/api\/services\/([\w-]+)\/build-jobs$/);
       if (req.method === 'POST' && serviceBuilds) {

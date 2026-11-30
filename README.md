@@ -89,11 +89,11 @@ MCP는 Streamable HTTP 연결 메타데이터를 등록합니다. 연결 상태�
 
 삭제는 관리 데이터에만 적용됩니다. 프로젝트 또는 MCP를 삭제하면 사용 연결은 함께 해제되며, MCP를 제공하는 프로젝트는 해당 MCP 등록을 먼저 지워야 삭제할 수 있습니다.
 
-서비스 화면의 **배포 계획**에서 전체 Git 커밋 SHA로 빌드 작업을 등록할 수 있습니다. 등록 시점의 저장소와 Docker 빌드 설정을 SQLite에 저장하며, 같은 서비스와 커밋은 한 번만 대기열에 등록됩니다. 대기 중인 작업을 취소할 수 있습니다. 워커가 실행 중이면 등록한 커밋을 배포합니다. GitHub 웹훅은 후속 작업입니다.
+서비스 화면의 **배포 계획**에서 프로젝트 브랜치의 최근 커밋을 선택해 빌드 작업을 등록할 수 있습니다. 최신 커밋이 기본으로 선택됩니다. 등록 시점의 커밋 SHA, 저장소와 Docker 빌드 설정을 SQLite에 저장하며, 같은 서비스와 커밋은 한 번만 대기열에 등록됩니다. 대기 중인 작업을 취소할 수 있습니다. 워커가 실행 중이면 등록한 커밋을 배포합니다. GitHub 웹훅은 후속 작업입니다.
 
 ## 배포 워커
 
-서비스의 **배포 계획**에서 커밋 SHA를 등록하면 워커가 Git 체크아웃, Docker 빌드·실행, 상태 확인, Nginx 경로 전환을 처리합니다. Nginx include와 기존 인증서를 연결하는 방법은 [배포 워커 실행](docs/deployment-worker.md)을 참고하세요. Windows 부팅 작업은 [WSL 자동 설치](docs/windows-wsl-install.md)에서, Hyper-V 구성은 [Linux VM 자동 시작·복구](docs/windows-vm-startup.md)에서 확인하세요.
+서비스의 **배포 계획**에서 커밋을 선택해 작업을 등록하면 워커가 Git 체크아웃, Docker 빌드·실행, 상태 확인, Nginx 경로 전환을 처리합니다. Nginx include와 기존 인증서를 연결하는 방법은 [배포 워커 실행](docs/deployment-worker.md)을 참고하세요. Windows 부팅 작업은 [WSL 자동 설치](docs/windows-wsl-install.md)에서, Hyper-V 구성은 [Linux VM 자동 시작·복구](docs/windows-vm-startup.md)에서 확인하세요.
 
 ## 다음 단계
 

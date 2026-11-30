@@ -1,6 +1,8 @@
-import type { GitAuth, JsonObject } from './types.js';
+import type { GitAuth, GitCommit, JsonObject } from './types.js';
 import { execFile } from 'node:child_process';
-import { devNull } from 'node:os';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { devNull, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { fail, HttpError, text } from './validation.js';
 
@@ -50,14 +52,19 @@ const credentialHelper = `!f() {
   fi
 }; f`;
 
-async function authenticatedGit(args: string[], repository: string, auth: GitAuth, timeout: number, cwd?: string, forgejoOrigin?: string): Promise<void> {
-  const url = gitRepository(repository, auth.provider === 'forgejo' ? forgejoOrigin : undefined);
+function gitEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
     if (/^GIT_(TRACE|CONFIG|CURL_VERBOSE|SSL_NO_VERIFY|ASKPASS)/.test(key)) delete env[key];
   }
-  Object.assign(env, {
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'false',
+  return Object.assign(env, {
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'false'
+  });
+}
+
+async function authenticatedGit(args: string[], repository: string, auth: GitAuth, timeout: number, cwd?: string, forgejoOrigin?: string): Promise<void> {
+  const url = gitRepository(repository, auth.provider === 'forgejo' ? forgejoOrigin : undefined);
+  const env = Object.assign(gitEnvironment(), {
     DAMA_GIT_PROTOCOL: url.protocol.slice(0, -1), DAMA_GIT_HOST: url.host, DAMA_GIT_PATH: url.pathname.slice(1),
     DAMA_GIT_USER: auth.username, DAMA_GIT_SECRET: auth.token
   });
@@ -79,4 +86,30 @@ export function checkGitAuth(repository: string, auth: GitAuth, forgejoOrigin?: 
 
 export function fetchGitCommit(repository: string, sha: string, auth: GitAuth, cwd: string, forgejoOrigin?: string): Promise<void> {
   return authenticatedGit(['-c', 'protocol.file.allow=never', 'fetch', '--no-tags', '--no-recurse-submodules', '--depth=1', '--', repository, sha], repository, auth, 120_000, cwd, forgejoOrigin);
+}
+
+export async function recentGitCommits(repository: string, branch: string, auth?: GitAuth, forgejoOrigin?: string): Promise<GitCommit[]> {
+  if (!repository) fail('프로젝트에 Git 저장소를 먼저 등록하세요.');
+  const url = new URL(repository);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) fail('프로젝트의 HTTP(S) Git 저장소 주소를 확인하세요.');
+  const ref = `refs/heads/${branch}`;
+  const cwd = await mkdtemp(join(tmpdir(), 'dama-commits-'));
+  const run = (args: string[]) => exec('git', args, { cwd, env: gitEnvironment(), timeout: 20_000, maxBuffer: 1024 * 1024, windowsHide: true });
+  try {
+    await run(['check-ref-format', ref]).catch(() => fail('프로젝트의 Git 브랜치 이름을 확인하세요.'));
+    await run(['init', '--quiet', '--template=']);
+    const fetch = ['-c', 'protocol.file.allow=never', 'fetch', '--no-tags', '--no-recurse-submodules', '--depth=15', '--filter=tree:0', '--', url.href, ref];
+    if (auth) await authenticatedGit(fetch, url.href, auth, 20_000, cwd, forgejoOrigin);
+    else await run(fetch).catch(() => { throw new HttpError(422, '브랜치 커밋을 가져오지 못했습니다. 저장소 주소와 브랜치를 확인하고, 비공개 저장소라면 PAT를 등록하세요.'); });
+    const { stdout } = await run(['log', '-z', '--topo-order', '-15', '--format=%H%x00%s', 'FETCH_HEAD', '--']);
+    const fields = stdout.split('\0');
+    const commits: GitCommit[] = [];
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      const sha = fields[index];
+      if (/^[a-f0-9]{40}$/.test(sha)) commits.push({ sha, subject: fields[index + 1].slice(0, 160) });
+    }
+    return commits;
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
 }

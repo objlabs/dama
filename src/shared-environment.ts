@@ -1,8 +1,9 @@
-import { execFile } from 'node:child_process';
+import { execFile, type ExecFileException } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { link, mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { DeployEnvironment, SharedKind, SharedResource } from './types.js';
 import type { Store } from './store.js';
 import { HttpError } from './validation.js';
@@ -10,12 +11,26 @@ import { HttpError } from './validation.js';
 const environments: DeployEnvironment[] = ['dev', 'test', 'release'];
 const kinds: SharedKind[] = ['postgres', 'minio', 'redis'];
 const postgres = 'postgres';
-const minioClient = 'minio/mc:RELEASE.2025-08-13T08-35-41Z';
+
+class SharedDockerError extends HttpError {
+  constructor(readonly output: string, error: ExecFileException) {
+    let message = '공용 환경의 Docker 작업에 실패했습니다.';
+    if (error.code === 'ENOENT') message = 'Docker 명령을 찾을 수 없습니다.';
+    else if (error.killed) message = 'Docker 작업이 제한 시간 안에 끝나지 않았습니다.';
+    else if (/docker daemon|docker\.sock|docker engine is not running/i.test(output)) message = 'Docker 엔진에 연결할 수 없습니다. Docker 서비스 또는 Dama의 접근 권한을 확인하세요.';
+    else if (/compose.*not a docker command|unknown flag: --wait/i.test(output)) message = '공용 환경을 시작할 수 있는 Docker Compose 플러그인이 필요합니다.';
+    else if (/no space left on device|disk quota exceeded/i.test(output)) message = 'Docker 저장 공간이 부족합니다.';
+    else if (/pull access denied|failed to (?:pull|resolve reference)|no matching manifest|manifest unknown|toomanyrequests|registry.*(?:timeout|denied)/i.test(output)) message = '공용 환경 이미지를 가져오지 못했습니다. Docker 레지스트리 연결과 이미지 상태를 확인하세요.';
+    else if (/port is already allocated|address already in use/i.test(output)) message = 'Docker 컨테이너가 사용할 포트가 이미 사용 중입니다.';
+    else if (/mounts? denied|invalid mount|bind source path/i.test(output)) message = 'Docker가 공용 환경의 저장 경로를 마운트할 수 없습니다.';
+    super(503, message);
+  }
+}
 
 function docker(args: string[], env: NodeJS.ProcessEnv, input?: string, timeout = 30_000): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile('docker', args, { env, timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout) =>
-      error ? reject(new HttpError(503, '공용 환경의 Docker 작업을 완료하지 못했습니다. Docker 연결과 컨테이너 상태를 확인하세요.')) : resolve(stdout.trim()));
+    const child = execFile('docker', args, { env, timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout, stderr) =>
+      error ? reject(new SharedDockerError(`${stdout}\n${stderr}`, error)) : resolve(stdout.trim()));
     child.stdin?.on('error', () => undefined);
     child.stdin?.end(input);
   });
@@ -129,13 +144,46 @@ export function createSharedEnvironment(store: Store, dataDirectory: string) {
       resp('AUTH', 'dama_admin', auth) + commands, 15_000);
     if (!/errors:\s*0\b/.test(result)) throw new HttpError(503, 'Redis 공용 환경의 인증이나 자원 권한 적용에 실패했습니다.');
   }
+  async function waitForRedis(environment: DeployEnvironment, password: string) {
+    const deadline = Date.now() + 25_000;
+    do {
+      const result = await docker([...base, 'exec', '-T', 'redis', '/bin/sh', '-ec',
+        'IFS= read -r password; REDISCLI_AUTH="$password" redis-cli --user dama_admin --raw PING'],
+      variables(environment), password + '\n', 4000).catch(error => {
+        if (error instanceof SharedDockerError &&
+            /connection refused|connection reset|is not running|is restarting|loading/i.test(error.output)) return '';
+        if (error instanceof SharedDockerError && /WRONGPASS|NOAUTH|NOPERM|AUTH failed/i.test(error.output)) return 'WRONGPASS';
+        throw error;
+      });
+      if (result === 'PONG') return;
+      if (/WRONGPASS|NOAUTH|NOPERM|AUTH failed/i.test(result)) {
+        throw new HttpError(503, 'Redis가 관리자 인증을 거부했습니다. 현재 Redis 볼륨과 공용 환경의 관리 자격 증명을 확인하세요.');
+      }
+      await sleep(500);
+    } while (Date.now() < deadline);
+    throw new HttpError(503, 'Redis가 제한 시간 안에 요청을 받을 준비를 마치지 못했습니다.');
+  }
   return {
     async list() { return { environments: await Promise.all(environments.map(status)), resources: store.listSharedResources() }; },
     start(environment: DeployEnvironment) {
       return exclusive(environment, async () => {
-        const admin = await ensureSecrets(environment);
-        await docker([...base, 'up', '-d', '--no-recreate', '--wait', ...kinds], variables(environment), undefined, 240_000);
-        await redisCommand(environment, admin.redis, resp('PING'));
+        const admin = await ensureSecrets(environment).catch(() => {
+          throw new HttpError(503, `${environment} 공용 환경의 비밀 파일을 읽거나 준비하지 못했습니다. 저장 경로, 여유 공간과 접근 권한을 확인하세요.`);
+        });
+        try {
+          await docker([...base, 'up', '-d', '--no-recreate', '--wait', ...kinds], variables(environment), undefined, 240_000);
+        } catch (error) {
+          if (!(error instanceof SharedDockerError)) throw error;
+          const current = await status(environment);
+          const labels = { postgres: 'PostgreSQL', minio: 'MinIO', redis: 'Redis' };
+          const states: Record<string, string> = {
+            absent: '미설치', created: '생성됨', exited: '종료됨', starting: '준비 중', restarting: '재시작 중', unhealthy: '상태 검사 실패'
+          };
+          const problems = current.available ? current.services.filter(service => service.status !== 'running')
+            .map(service => `${labels[service.kind]} ${states[service.status] ?? '상태 확인 필요'}`) : [];
+          throw new HttpError(503, `${environment} 공용 환경 시작 실패. ${error.message}${problems.length ? ' ' + problems.join(', ') + '.' : ''}`);
+        }
+        await waitForRedis(environment, admin.redis);
         return status(environment);
       });
     },
@@ -167,15 +215,18 @@ export function createSharedEnvironment(store: Store, dataDirectory: string) {
               resp('ACL', 'SAVE'));
           } else {
             const target = bucket(name);
-            await docker(['run', '--rm', '-i', '--network', `dama-db-${environment}`, '--entrypoint', '/bin/sh', minioClient, '-ec', `
+            await docker([...base, 'exec', '-T', 'minio', '/bin/sh', '-ec', `
               IFS= read -r admin
               IFS= read -r password
               IFS= read -r policy
-              export MC_HOST_shared="http://dama-admin:$admin@minio:9000"
-              printf '%s' "$policy" > /tmp/policy.json
+              work=$(mktemp -d)
+              trap 'rm -rf "$work"' EXIT
+              export MC_CONFIG_DIR="$work"
+              export MC_HOST_shared="http://dama-admin:$admin@127.0.0.1:9000"
+              printf '%s' "$policy" > "$work/policy.json"
               mc mb --ignore-existing "shared/$1"
               mc anonymous set none "shared/$1"
-              mc admin policy create shared "$1" /tmp/policy.json
+              mc admin policy create shared "$1" "$work/policy.json"
               mc admin user add shared "$2" "$password"
               mc admin policy attach shared "$1" --user "$2"
             `, '--', target, accessKey(name)], variables(environment), [admin.minio, secret[0], minioPolicy(target), ''].join('\n'), 100_000);

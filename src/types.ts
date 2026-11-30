@@ -8,6 +8,7 @@ export interface Address { basePath: string; defaultUrl: string }
 export interface ProjectInput { name: string; kind: ProjectKind; repository: string; branch: string; domain: string }
 export interface Project extends ProjectInput { id: string; createdAt: string }
 export type GitProvider = 'github' | 'gitlab' | 'forgejo';
+export type GitCommit = { sha: string; subject: string };
 export type ForgejoSettings = { dataPath: string; port: number; owner: string | null };
 export type ForgejoStatus = {
   settings: ForgejoSettings | null; defaultPath: string; url: string | null;

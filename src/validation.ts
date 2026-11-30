@@ -113,10 +113,10 @@ function serviceDeployment(value: unknown): ServiceDeployment {
 }
 
 export function serviceInput(body: JsonObject): ServiceInput {
-  const name = text(body.name, '서비스 이름', 63);
-  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)) fail('서비스 이름은 영문 소문자로 시작하고 소문자·숫자·하이픈을 사용하세요.');
-  const routeSegment = text(body.routeSegment, '접속 경로', 63, true);
-  if (routeSegment && !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(routeSegment)) fail('접속 경로는 비우거나 api 같은 영문 소문자·숫자·하이픈 이름을 입력하세요.');
+  const name = text(body.name, '관리 화면에 표시할 이름', 63);
+  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)) fail('관리 화면에 표시할 이름은 영문 소문자로 시작하고 소문자·숫자·하이픈을 사용하세요.');
+  const routeSegment = text(body.routeSegment, '주소 끝에 붙일 단어', 63, true);
+  if (routeSegment && !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(routeSegment)) fail('주소 끝에 붙일 단어는 api처럼 슬래시 없이 입력하세요. 영문 소문자로 시작하고 소문자·숫자·하이픈을 사용할 수 있습니다.');
   if (typeof body.containerPort !== 'number' || !Number.isInteger(body.containerPort) || body.containerPort < 1 || body.containerPort > 65535) fail('컨테이너 포트는 1~65535 정수여야 합니다.');
   const healthPath = text(body.healthPath ?? '/health', '상태 확인 경로', 500);
   if (!/^\/(?:[a-zA-Z0-9_~.-]+\/?)*$/.test(healthPath) || healthPath.split('/').some(part => part === '.' || part === '..')) fail('상태 확인 경로는 /health 형식의 서비스 내부 경로여야 합니다.');

@@ -1,6 +1,6 @@
 import type { TestContext } from 'node:test';
 import type { AddressInfo } from 'node:net';
-import type { ProjectInput, ProjectView, McpServer, ServiceInput, Service, Snapshot, DeploymentPlan, BuildJob } from '../src/types.js';
+import type { ProjectInput, ProjectView, McpServer, ServiceInput, Service, Snapshot, DeploymentPlan, BuildJob, GitCommit } from '../src/types.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -10,13 +10,14 @@ import { once } from 'node:events';
 import { createServer, request as httpRequest } from 'node:http';
 import { createStore } from '../src/store.js';
 import { createApp } from '../src/server.js';
+import { createSharedEnvironment } from '../src/shared-environment.js';
 import { allocateHostPort } from '../src/deployment-ports.js';
 
 async function setup(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'dama-test-'));
   const database = join(dir, 'test.sqlite');
   const store = createStore(database);
-  const server = createApp(store);
+  const server = createApp(store, createSharedEnvironment(store, join(dir, 'shared')));
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); store.close(); await rm(dir, { recursive: true, force: true }); });
@@ -151,6 +152,35 @@ test('queue fixed commits, reject duplicates, persist FIFO order, and cancel wai
   assert.deepEqual((await api<Snapshot>('/api/state')).body.buildJobs, []);
 });
 
+test('load commits from the configured Git branch and enqueue the chosen commit', { skip: process.platform === 'win32' }, async t => {
+  const { api, dir } = await setup(t);
+  const p = (await api<ProjectView>('/api/projects', 'POST', { ...project, branch: 'release/stable' })).body;
+  const s = (await api<Service>(`/api/projects/${p.id}/services`, 'POST', service)).body;
+  const previousPath = process.env.PATH;
+  process.env.PATH = dir;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  });
+  const latest = 'a'.repeat(40);
+  const older = 'b'.repeat(40);
+  await writeFile(join(dir, 'git'), `#!/bin/sh
+case "$*" in
+  'check-ref-format refs/heads/release/stable'|'init --quiet --template=') exit 0 ;;
+  *' fetch --no-tags --no-recurse-submodules --depth=15 --filter=tree:0 -- https://github.com/example/app refs/heads/release/stable') exit 0 ;;
+  'log -z --topo-order -15 --format=%H%x00%s FETCH_HEAD --')
+    printf '%s\\000%s\\000%s\\000%s\\000' '${latest}' 'Latest change' '${older}' 'Earlier change' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  const commits = await api<GitCommit[]>(`/api/services/${s.id}/commits`);
+  assert.equal(commits.status, 200);
+  assert.deepEqual(commits.body, [{ sha: latest, subject: 'Latest change' }, { sha: older, subject: 'Earlier change' }]);
+  const job = await api<BuildJob>(`/api/services/${s.id}/build-jobs`, 'POST', { commitSha: commits.body[1].sha });
+  assert.equal(job.status, 201);
+  assert.equal(job.body.commitSha, older);
+});
+
 test('monorepo services share a repository and container ports but own their route and build config', async t => {
   const { api } = await setup(t);
   const p = (await api<ProjectView>('/api/projects', 'POST', project)).body;
@@ -224,6 +254,53 @@ test('project Git PAT API creates, rotates and removes credentials without retur
   const removed = await api(endpoint, 'DELETE');
   assert.deepEqual(removed, { status: 200, body: { gitAuth: null } });
   assert.equal((await api(endpoint + '/check', 'POST', {})).status, 400);
+});
+
+test('shared startup retries Redis readiness and reports specific failures without exposing Docker output', { skip: process.platform === 'win32' }, async t => {
+  const { api, dir } = await setup(t);
+  const previousPath = process.env.PATH;
+  process.env.PATH = dir;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  });
+  await writeFile(join(dir, 'docker'), `#!/bin/sh
+case "$*" in
+  *' up -d '*)
+    if [ "$DAMA_ENVIRONMENT" = test ]; then
+      printf '%s\\n' 'failed to resolve reference; token=fixture-secret' >&2
+      exit 1
+    fi ;;
+  *' ps --all --format json')
+    if [ "$DAMA_ENVIRONMENT" = test ]; then
+      printf '%s\\n' '{"Service":"minio","State":"exited"}'
+    else
+      printf '%s\\n' '[{"Service":"postgres","State":"running","Health":"healthy"},{"Service":"minio","State":"running"},{"Service":"redis","State":"running"}]'
+    fi ;;
+  *' exec -T redis '*)
+    if [ "$DAMA_ENVIRONMENT" = release ]; then
+      printf '%s\\n' 'AUTH failed: WRONGPASS fixture-secret' >&2
+      exit 1
+    fi
+    if [ ! -f "$DAMA_REDIS_ACL_FILE.probed" ]; then
+      : > "$DAMA_REDIS_ACL_FILE.probed"
+      printf '%s\\n' 'Connection refused' >&2
+      exit 1
+    fi
+    printf '%s\\n' PONG ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+
+  assert.equal((await api('/api/shared-environments/dev/start', 'POST')).status, 200);
+  const image = await api<{ error: string }>('/api/shared-environments/test/start', 'POST');
+  assert.equal(image.status, 503);
+  assert.match(image.body.error, /이미지를 가져오지 못했습니다.*MinIO 종료됨/);
+  assert.doesNotMatch(image.body.error, /fixture-secret/);
+  const auth = await api<{ error: string }>('/api/shared-environments/release/start', 'POST');
+  assert.equal(auth.status, 503);
+  assert.match(auth.body.error, /Redis가 관리자 인증을 거부했습니다/);
+  assert.doesNotMatch(auth.body.error, /fixture-secret/);
 });
 
 test('Forgejo reports unavailable Compose before saving settings and reports Docker connection failures on restart', { skip: process.platform === 'win32' }, async t => {
