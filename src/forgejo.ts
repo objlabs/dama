@@ -9,6 +9,9 @@ import { fail, HttpError, text } from './validation.js';
 
 const exec = promisify(execFile);
 const composeFile = resolve('deploy/forgejo/compose.yaml');
+const startupGraceMs = 45_000;
+const internalPort = 3000;
+const versionNeedsLogin = (status: number) => status === 401 || status === 403;
 const slug = /^[a-z0-9_.-]+$/i;
 const isSlug = (value: string) => slug.test(value) && value !== '.' && value !== '..';
 
@@ -23,10 +26,103 @@ async function compose(settings: ForgejoSettings | null, args: string[], timeout
   return (await exec('docker', ['compose', '-p', 'dama-forgejo', '-f', composeFile, ...args], { env, timeout, maxBuffer: 512 * 1024 })).stdout.trim();
 }
 
+async function checkCompose() {
+  try {
+    await exec('docker', ['compose', 'version'], { timeout: 10_000 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new HttpError(503, 'Docker 명령을 찾을 수 없습니다. Dama가 실행되는 환경에 Docker를 설치하세요.');
+    }
+    throw new HttpError(503, 'Docker Compose 플러그인을 실행할 수 없습니다. Dama가 실행되는 환경에서 docker compose version을 확인하세요.');
+  }
+}
+
+function startError(error: unknown): HttpError {
+  if (error instanceof HttpError) return error;
+  const stderr = (error as { stderr?: string }).stderr ?? '';
+  if (/docker daemon|docker\.sock/i.test(stderr)) {
+    return new HttpError(503, 'Docker 엔진에 연결할 수 없습니다. Docker 서비스와 Dama의 접근 권한을 확인하세요.');
+  }
+  if (/port is already allocated|address already in use/i.test(stderr)) {
+    return new HttpError(409, 'Forgejo에 설정된 포트를 다른 서비스가 사용 중입니다.');
+  }
+  if (/mounts? denied|invalid mount|bind source path/i.test(stderr)) {
+    return new HttpError(503, 'Docker가 Forgejo 저장 폴더를 마운트할 수 없습니다. 경로와 접근 권한을 확인하세요.');
+  }
+  if (/pull access denied|failed to (?:pull|resolve reference)|manifest unknown/i.test(stderr)) {
+    return new HttpError(503, 'Forgejo 이미지를 가져오지 못했습니다. Docker에서 codeberg.org에 연결할 수 있는지 확인하세요.');
+  }
+  if ((error as Error).message === '3000–3999 범위에 사용할 수 있는 호스트 포트가 없습니다.') {
+    return new HttpError(409, (error as Error).message);
+  }
+  return new HttpError(503, 'Docker Compose가 Forgejo를 시작하지 못했습니다. Docker의 Forgejo 컨테이너 상태를 확인하세요.');
+}
+
 async function isRunning(settings: ForgejoSettings) {
   const result = await compose(settings, ['ps', '--status', 'running', '--quiet', 'forgejo']);
   if (!result) return false;
   return (await compose(settings, ['port', 'forgejo', '3000'])) === `127.0.0.1:${settings.port}`;
+}
+
+async function forgejoContainer(settings: ForgejoSettings) {
+  const id = await compose(settings, ['ps', '--all', '--quiet', 'forgejo']);
+  if (!id) return null;
+  const { stdout } = await exec('docker', ['inspect', '--type', 'container', '--format', '{{json .State}}', id], { timeout: 10_000 });
+  const state = JSON.parse(stdout) as { Status: string; StartedAt: string; ExitCode: number };
+  return { ...state, id };
+}
+
+async function diagnoseForgejo(settings: ForgejoSettings, url: string) {
+  const container = await forgejoContainer(settings);
+  if (!container) return 'Forgejo 컨테이너가 없습니다. 저장소 화면에서 시작을 눌러 설치하세요.';
+  const [mapping, outside, version, inside, containerLogs] = await Promise.allSettled([
+    compose(settings, ['port', 'forgejo', String(internalPort)]),
+    fetch(`${url}/api/healthz`, { redirect: 'manual', signal: AbortSignal.timeout(3000) }),
+    forgejoRequest(url, '/version'),
+    container.Status === 'running'
+      ? exec('docker', ['exec', container.id, 'wget', '-T', '3', '-q', '-O', '/dev/null', `http://127.0.0.1:${internalPort}/api/healthz`], { timeout: 5000 })
+      : Promise.resolve(),
+    exec('docker', ['logs', '--tail', '25', '--timestamps', container.id], { timeout: 8000, maxBuffer: 256 * 1024 })
+  ]);
+  const outsideOk = outside.status === 'fulfilled' && outside.value.ok;
+  const insideOk = container.Status === 'running' && inside.status === 'fulfilled';
+  const findings = [`Docker 상태: ${container.Status} (종료 코드 ${container.ExitCode})`,
+    `Docker 포트 연결: ${mapping.status === 'fulfilled' ? mapping.value : '확인 실패'} → ${internalPort}`,
+    `컨테이너 내부 HTTP: ${insideOk ? '응답 정상' : container.Status === 'running' ? '응답 확인 실패' : '컨테이너 중지'}`,
+    `Dama에서 HTTP: ${outside.status === 'fulfilled' ? `HTTP ${outside.value.status}` : '연결 실패'}`,
+    `버전 API: ${version.status === 'fulfilled' ? `HTTP ${version.value.status}` : '연결 실패'}`];
+  if (insideOk && !outsideOk) {
+    findings.push('Forgejo는 컨테이너 안에서 응답합니다. Docker 포트 연결 또는 호스트 포트의 문제가 의심됩니다.');
+  } else if (outsideOk) {
+    findings.push(version.status === 'fulfilled' && versionNeedsLogin(version.value.status)
+      ? 'Forgejo가 정상 실행 중입니다. 버전 API에는 로그인이 필요합니다.'
+      : 'Forgejo 웹 서버에 접속됩니다.');
+  } else if (container.Status === 'running') {
+    findings.push('컨테이너는 실행 중이지만 Forgejo의 내부 HTTP 응답을 확인하지 못했습니다.');
+  }
+  const logs = containerLogs.status === 'fulfilled'
+    ? (containerLogs.value.stdout + '\n' + containerLogs.value.stderr)
+      .replace(/(authorization\s*[:=]\s*)(?:Bearer|Basic|token)\s+[^\s,;]+/gi, '$1[숨김]')
+      .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[숨김]@')
+      .replace(/((?:password|passwd|token|secret)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[숨김]')
+      .trim().slice(-8000)
+    : '';
+  if (logs) findings.push('', '최근 Forgejo 로그', logs);
+  return findings.join('\n');
+}
+
+async function forgejoStartupMessage(settings: ForgejoSettings) {
+  const logs = await compose(settings, ['logs', '--no-color', '--tail', '30', 'forgejo']).catch(() => '');
+  if (/permission denied|operation not permitted|read-only file system/i.test(logs)) {
+    return 'Forgejo가 저장 폴더에 쓸 수 없습니다. 선택한 저장 경로와 권한을 확인하세요.';
+  }
+  const listeners = [...logs.matchAll(/Listen: https?:\/\/\S*:(\d+)\s*$/gm)];
+  const port = listeners.at(-1)?.[1];
+  if (port && port !== '3000') return 'Forgejo 내부 포트 설정이 바뀌었습니다. 다시 시작을 눌러 Docker 포트 설정을 적용하세요.';
+  if (/database.*(?:failed|error)|unable to open database|database is locked/i.test(logs)) {
+    return 'Forgejo가 데이터베이스를 열지 못했습니다. 저장 경로와 초기 설정의 데이터베이스 항목을 확인하세요.';
+  }
+  return 'Forgejo 웹 서버가 응답하지 않습니다. 다시 시작한 뒤 상태를 확인하세요.';
 }
 
 export async function requireLocalForgejo(store: Store, repository: string): Promise<string | undefined> {
@@ -63,30 +159,43 @@ function repositoryView(value: unknown, origin: string): ForgejoRepository {
 }
 
 export function createForgejo(store: Store, defaultPath = resolve(dirname(resolve(process.env.DAMA_DB ?? 'data/dama.sqlite')), 'forgejo')) {
-  let changing = false;
+  let changing: 'start' | 'stop' | undefined;
   const status = async (): Promise<ForgejoStatus> => {
     const settings = store.forgejoSettings();
     const url = store.forgejoOrigin() ?? null;
-    let state: ForgejoStatus['state'] = 'unconfigured';
-    if (settings && url) {
-      state = 'unavailable';
+    const current = { settings, defaultPath, url };
+    if (changing === 'start') return { ...current, state: 'starting' };
+    if (!settings || !url) return { ...current, state: 'unconfigured' };
+    let container: Awaited<ReturnType<typeof forgejoContainer>>;
+    try { container = await forgejoContainer(settings); }
+    catch (error) { return { ...current, state: 'unavailable', message: startError(error).message }; }
+
+    if (!container || container.Status === 'created' ||
+        (container.Status === 'exited' && [0, 143].includes(container.ExitCode))) return { ...current, state: 'stopped' };
+    if (container.Status === 'running') {
+      const mapped = await compose(settings, ['port', 'forgejo', '3000']).catch(() => '');
+      if (mapped !== `127.0.0.1:${settings.port}`) {
+        return { ...current, state: 'unavailable', message: 'Forgejo의 Docker 포트 연결을 확인할 수 없습니다. 다시 시작을 눌러 연결을 적용하세요.' };
+      }
       try {
-        if (!await isRunning(settings)) state = 'stopped';
-        else {
-          state = 'starting';
-          const response = await forgejoRequest(url, '/version');
-          const version = response.ok ? await response.json() as { version?: unknown } : null;
-          state = typeof version?.version === 'string' ? 'ready' : 'setup';
+        const response = await forgejoRequest(url, '/version');
+        if (response.ok) {
+          const version = await response.json() as { version?: unknown } | null;
+          if (typeof version?.version === 'string') return { ...current, state: 'ready' };
+        } else if (response.status === 404 || versionNeedsLogin(response.status)) {
+          const health = await fetch(`${url}/api/healthz`, { redirect: 'manual', signal: AbortSignal.timeout(2000) });
+          if (health.ok) return { ...current, state: response.status === 404 ? 'setup' : 'ready' };
         }
-      } catch { /* Preserve the latest known state. */ }
+      } catch { /* A container may start before its HTTP listener is ready. */ }
+      if (Date.now() - Date.parse(container.StartedAt) < startupGraceMs) return { ...current, state: 'starting' };
     }
-    return { settings, defaultPath, url, state };
+    return { ...current, state: 'unavailable', message: await forgejoStartupMessage(settings) };
   };
-  const change = async (fn: () => Promise<void>) => {
+  const change = async (operation: 'start' | 'stop', fn: () => Promise<void>) => {
     if (changing) throw new HttpError(409, 'Forgejo 작업이 진행 중입니다.');
-    changing = true;
+    changing = operation;
     try { await fn(); }
-    finally { changing = false; }
+    finally { changing = undefined; }
     return status();
   };
   async function readyOrigin() {
@@ -96,19 +205,30 @@ export function createForgejo(store: Store, defaultPath = resolve(dirname(resolv
   }
   return {
     status,
-    start: (value: unknown) => change(async () => {
+    async diagnostics() {
+      const settings = store.forgejoSettings();
+      const url = store.forgejoOrigin();
+      if (!settings || !url) throw new HttpError(404, '먼저 Forgejo 설치를 시작하세요.');
+      try { return await diagnoseForgejo(settings, url); }
+      catch (error) { throw startError(error); }
+    },
+    start: (value: unknown) => change('start', async () => {
       let settings = store.forgejoSettings();
       if (settings) {
         if (value !== undefined && value !== settings.dataPath) fail('이미 설정된 저장 경로로 Forgejo를 시작하세요.');
+        await checkCompose();
         try {
           if (await realpath(settings.dataPath) !== settings.dataPath) throw new Error('Forgejo data path changed');
-          await compose(settings, ['up', '-d'], 240_000);
+        } catch {
+          throw new HttpError(400, '설정된 Forgejo 저장 폴더를 열 수 없습니다. 저장 경로와 접근 권한을 확인하세요.');
         }
-        catch { throw new HttpError(503, 'Forgejo를 시작하지 못했습니다. Docker, 저장 경로, 포트 사용 상태를 확인하세요.'); }
+        try { await compose(settings, ['up', '-d', '--force-recreate', 'forgejo'], 240_000); }
+        catch (error) { throw startError(error); }
         return;
       }
       const path = value === undefined ? defaultPath : text(value, 'Forgejo 저장 경로', 1024);
       if (!isAbsolute(path) || /[\x00-\x1f$]/.test(path)) fail('호스트의 절대 저장 경로를 입력하세요.');
+      await checkCompose();
       let dataPath: string;
       try {
         await mkdir(path, { recursive: true, mode: 0o700 });
@@ -134,11 +254,10 @@ export function createForgejo(store: Store, defaultPath = resolve(dirname(resolv
           }
         });
       } catch (error) {
-        if (error instanceof HttpError) throw error;
-        throw new HttpError(503, 'Forgejo를 시작하지 못했습니다. Docker, 저장 경로, 3000–3999 포트를 확인하세요.');
+        throw startError(error);
       }
     }),
-    stop: () => change(async () => {
+    stop: () => change('stop', async () => {
       const settings = store.forgejoSettings();
       if (!settings) return;
       try { await compose(settings, ['stop', 'forgejo'], 30_000); }

@@ -11,6 +11,7 @@ Install Dama on a Debian or Ubuntu systemd VM.
   --cert-dir PATH       Use fullchain.pem and privkey.pem from PATH
                         (default /etc/letsencrypt/live/HOST).
   --prebuilt DIR        Install a packaged Dama build from DIR.
+  --reinstall           Replace the Dama release and keep its installed data.
   --route53 EMAIL       Issue the domain certificate if needed, then
                         enable daily renewal. Requires root Route 53 credentials.
   --certbot-renewal     Enable daily renewal for an existing Certbot certificate.
@@ -29,6 +30,7 @@ host=
 route53_email=
 renew=false
 nginx_admin_only=false
+reinstall=false
 acme_arguments=()
 while (($#)); do
     case "$1" in
@@ -56,6 +58,7 @@ while (($#)); do
             ;;
         --certbot-renewal) renew=true; shift ;;
         --nginx-admin-only) nginx_admin_only=true; shift ;;
+        --reinstall) reinstall=true; shift ;;
         --accept-acme-terms) acme_arguments=(--agree-tos --non-interactive); shift ;;
         *) fail "Unknown option $1. See --help." ;;
     esac
@@ -102,6 +105,7 @@ templates="$source_dir/deploy/systemd"
 install_config() {
     local mode=$1 source=$2 destination=$3
     if [[ -e "$destination" || -L "$destination" ]]; then
+        if "$reinstall"; then return; fi
         [[ -f "$destination" && ! -L "$destination" ]] && cmp -s "$source" "$destination" ||
             fail "Existing configuration differs: $destination"
         return
@@ -171,6 +175,9 @@ hosts_line="127.0.0.1 $host # Dama installer"
 
 packages=()
 command -v docker >/dev/null || packages+=(docker.io)
+if [[ "$ID" == ubuntu ]] && ! docker compose version >/dev/null 2>&1; then
+    packages+=(docker-compose-v2)
+fi
 [[ -x /usr/sbin/nginx ]] || packages+=(nginx)
 command -v git >/dev/null || packages+=(git)
 command -v curl >/dev/null || packages+=(curl)
@@ -195,6 +202,15 @@ fi
 
 exec 9>/run/dama-install.lock
 flock --nonblock 9 || fail 'Another Dama installation is running.'
+previous_release=
+database=/var/lib/dama/dama.sqlite
+if "$reinstall"; then
+    [[ -L /opt/dama/current && -f "$database" && -f /etc/dama/dama.env ]] || fail 'An installed release and database are required.'
+    grep -Fx "DAMA_DB=$database" /etc/dama/dama.env >/dev/null || fail 'This installer cannot back up the configured database path.'
+    previous_release=$(readlink -f /opt/dama/current)
+    [[ -f "$previous_release/dist/src/server.js" ]] || fail 'The installed release is missing.'
+    systemctl stop dama-worker.service dama.service
+fi
 for service in dama.service dama-worker.service; do
     if systemctl is-active --quiet "$service"; then
         fail "$service is already running. This installer is for initial setup."
@@ -208,12 +224,27 @@ scratch=$(mktemp -d /tmp/dama-install.XXXXXX)
 site_added=false
 hosts_added=false
 start_attempted=false
+link_switched=false
 complete=false
 cleanup() {
     local result=$?
     if ! "$complete"; then
         if "$start_attempted"; then
             systemctl stop dama-worker.service dama.service || true
+        fi
+        if "$reinstall" && "$link_switched"; then
+            ln -s "$previous_release" "$release/rollback"
+            mv -Tf "$release/rollback" /opt/dama/current
+            if "$start_attempted"; then
+                for file in "$database" "$database-wal" "$database-shm"; do
+                    saved="$scratch/$(basename "$file")"
+                    if [[ -f "$saved" ]]; then
+                        cp -p -- "$saved" "$file"
+                    else
+                        rm -f -- "$file"
+                    fi
+                done
+            fi
         fi
         if "$hosts_added"; then
             awk -v line="$hosts_line" '$0 != line' /etc/hosts > "$scratch/hosts"
@@ -230,6 +261,11 @@ cleanup() {
     return "$result"
 }
 trap cleanup EXIT
+if "$reinstall"; then
+    for file in "$database" "$database-wal" "$database-shm"; do
+        if [[ -f "$file" ]]; then cp -p -- "$file" "$scratch/"; fi
+    done
+fi
 
 log "Prepare Node.js $node_version and verify the build"
 install -d -m 0755 /opt/dama/runtime /opt/dama/releases
@@ -315,6 +351,7 @@ done
 if [[ -e /opt/dama/current && ! -L /opt/dama/current ]]; then fail '/opt/dama/current must be a symlink.'; fi
 ln -s "$release" "$release/current-next"
 mv -Tf "$release/current-next" /opt/dama/current
+link_switched=true
 
 sed -e "s|@DOMAIN@|$host|g" -e "s|@CERTIFICATE@|$cert_dir/fullchain.pem|" -e "s|@PRIVATE_KEY@|$cert_dir/privkey.pem|" \
     "$templates/dama-site.conf.example" > "$scratch/dama-apps.conf"

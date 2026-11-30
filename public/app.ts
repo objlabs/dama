@@ -14,6 +14,9 @@ let forgejo: ForgejoStatus | null = null;
 let repositories: ForgejoRepository[] = [];
 let forgejoMessage = '';
 let forgejoBusy = false;
+let forgejoPoll: ReturnType<typeof setTimeout> | undefined;
+let forgejoDiagnostic = '';
+let forgejoDiagnosticBusy = false;
 let nginx: NginxState | null = null;
 let nginxEdit = '';
 let nginxMessage = '';
@@ -102,15 +105,16 @@ function section(title: string, content: string, action = ''): string { return `
 function repositoryPanel() {
   const title = '저장소 · Forgejo';
   if (!forgejo) return section(title, '<p class="quiet">Forgejo 상태를 확인하고 있습니다.</p>');
-  const { settings, state: status, url } = forgejo;
+  const { settings, state: status, url, message } = forgejo;
   const disabled = forgejoBusy ? 'disabled' : '';
-  const labels = { unconfigured: '미설치', starting: '시작 중', setup: '초기 설정 필요', ready: '실행 중', stopped: '중지', unavailable: 'Docker 연결 확인 필요' };
+  const labels = { unconfigured: '미설치', starting: '시작 중', setup: '초기 설정 필요', ready: '실행 중', stopped: '중지', unavailable: '연결할 수 없음' };
   const running = ['starting', 'setup', 'ready'].includes(status);
-  const open = url && running ? `<a class="button secondary" href="${escape(url)}" target="_blank" rel="noopener">Forgejo 열기</a>` : '';
+  const open = url && (status === 'ready' || status === 'setup') ? `<a class="button secondary" href="${escape(url)}" target="_blank" rel="noopener">Forgejo 열기</a>` : '';
   const lifecycle = settings ? `<p class="field-note">저장 경로 <strong>${escape(settings.dataPath)}</strong> · 포트 ${settings.port}</p>
       <div class="git-actions">${open}${running ? `<button class="button secondary" data-forgejo="stop" ${disabled}>중지</button>`
-        : `<button class="button secondary" data-forgejo="start" ${disabled}>시작</button>`}
-        <button class="button secondary" data-forgejo="refresh" ${disabled}>상태 새로고침</button></div>`
+        : `<button class="button secondary" data-forgejo="start" ${disabled}>${status === 'unavailable' ? '다시 시작' : '시작'}</button>`}
+        <button class="button secondary" data-forgejo="refresh" ${disabled}>상태 새로고침</button>
+        <button class="button secondary" data-forgejo="diagnostics" ${forgejoDiagnosticBusy ? 'disabled' : disabled}>${forgejoDiagnosticBusy ? '진단 중…' : '진단 보기'}</button></div>`
     : `<form id="forgejo-start-form" class="shared-form">
       <label>호스트 저장 경로<input name="dataPath" required maxlength="1024" value="${escape(forgejo.defaultPath)}"></label>
       <button class="button primary" ${disabled}>설치 및 시작</button>
@@ -123,8 +127,8 @@ function repositoryPanel() {
   const rows = repositories.map(repository => `<tr><td><a href="${escape(repository.cloneUrl.slice(0, -4))}" target="_blank" rel="noopener"><strong>${escape(repository.fullName)}</strong></a><small class="endpoint">${escape(repository.cloneUrl)}</small></td>
     <td>${repository.private ? '비공개' : '공개'}</td><td>${repository.empty ? '커밋 없음' : escape(repository.branch)}</td></tr>`).join('');
   return section(title, `<div class="project-card forgejo-panel"><strong>${labels[status]}</strong>
-    <p role="status" class="section-note">${escape(forgejoMessage || (status === 'setup' ? 'Forgejo를 열고 첫 관리자 계정을 만든 뒤 상태를 새로고침하세요.' : ''))}</p>
-    ${lifecycle}${authentication}
+    <p role="status" class="section-note">${escape(forgejoMessage || message || (status === 'setup' ? 'Forgejo를 열고 첫 관리자 계정을 만드세요. 초기 설정의 HTTP 수신 포트는 3000입니다.' : ''))}</p>
+    ${lifecycle}${forgejoDiagnostic ? `<pre class="field-note forgejo-output" role="status">${escape(forgejoDiagnostic)}</pre>` : ''}${authentication}
     ${status === 'ready' && settings?.owner ? `<form id="forgejo-repository-form" class="shared-form">
       <label>새 저장소 이름<input required maxlength="100" name="name" placeholder="objet-backend"></label>
       <label>공개 범위<select name="visibility"><option value="private">비공개</option><option value="public">공개</option></select></label>
@@ -135,16 +139,26 @@ function repositoryPanel() {
     </div>`);
 }
 async function loadForgejo() {
+  clearTimeout(forgejoPoll);
   forgejo = await request<ForgejoStatus>('/api/forgejo');
   repositories = [];
   if (forgejo.state === 'ready' && forgejo.settings?.owner) {
     try { repositories = await request<ForgejoRepository[]>('/api/forgejo/repositories'); }
     catch (error) { forgejoMessage = errorMessage(error); }
   }
-  if (view === 'shared') render();
+  if (view === 'shared') {
+    render();
+    if (forgejo.state === 'starting' && !forgejoBusy) {
+      forgejoPoll = setTimeout(() => {
+        if (view === 'shared' && !forgejoBusy) void loadForgejo().catch(showError);
+      }, 3000);
+    }
+  }
 }
 async function changeForgejo(path: string, method: string, data?: unknown) {
   if (forgejoBusy) return;
+  clearTimeout(forgejoPoll);
+  forgejoDiagnostic = '';
   forgejoBusy = true;
   forgejoMessage = 'Forgejo 요청을 처리하고 있습니다.';
   render();
@@ -157,6 +171,20 @@ async function changeForgejo(path: string, method: string, data?: unknown) {
     await loadForgejo().catch(showError);
   }
 }
+async function showForgejoDiagnostic() {
+  if (forgejoDiagnosticBusy || forgejoBusy) return;
+  forgejoDiagnosticBusy = true;
+  render();
+  try { forgejoDiagnostic = (await request<{ output: string }>('/api/forgejo/diagnostics')).output; }
+  catch (error) { forgejoDiagnostic = errorMessage(error); }
+  finally {
+    forgejoDiagnosticBusy = false;
+    if (view === 'shared') render();
+  }
+}
+window.addEventListener('focus', () => {
+  if (view === 'shared' && forgejo?.state === 'setup' && !forgejoBusy) void loadForgejo().catch(showError);
+});
 function nginxPanel() {
   const domainSettings = state.deploymentDomain;
   const defaultDomain = domainSettings.editable ? `<form id="deployment-domain-form" class="shared-form">
@@ -578,6 +606,7 @@ document.addEventListener('click', async event => {
   if (button.dataset.forgejo === 'start') await changeForgejo('start', 'POST', {});
   if (button.dataset.forgejo === 'stop' && confirm('Forgejo를 중지할까요? 저장소에 접속할 수 없게 됩니다.')) await changeForgejo('stop', 'POST');
   if (button.dataset.forgejo === 'refresh') { forgejoMessage = ''; await loadForgejo().catch(showError); }
+  if (button.dataset.forgejo === 'diagnostics') await showForgejoDiagnostic();
   if (button.dataset.forgejo === 'forget' && confirm('Dama에서 Forgejo 관리 토큰을 제거할까요?')) await changeForgejo('token', 'DELETE');
   if (button.dataset.startShared) await changeShared(`/api/shared-environments/${button.dataset.startShared}/start`);
   if (button.dataset.stopShared && confirm(`${button.dataset.stopShared} 공용 환경을 중지하면 연결된 앱의 DB·저장소·Redis 접속이 끊깁니다. 중지할까요?`)) {

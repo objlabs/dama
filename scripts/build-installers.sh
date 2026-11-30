@@ -98,10 +98,10 @@ if [[ "$target" == windows || "$target" == all ]]; then
     cp -R deploy/database deploy/forgejo deploy/nginx deploy/systemd deploy/routes.example.json "$stage/payload/deploy/"
     copy_build "$stage/payload/prebuilt"
     if command -v makensis >/dev/null 2>&1; then
-        (cd "$stage" && makensis setup.nsi)
+        (cd "$stage" && makensis "-DDAMA_VERSION=$version" setup.nsi)
     else
         docker run --rm --mount "type=bind,source=$stage,target=/build" -w /build debian:bookworm-slim \
-            sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends nsis >/dev/null && makensis setup.nsi'
+            sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends nsis >/dev/null && makensis "-DDAMA_VERSION=$1" setup.nsi' sh "$version"
     fi
     artifact="Dama-$version-Windows-Setup.exe"
     cp "$stage/Dama-Setup.exe" "$out/$artifact"

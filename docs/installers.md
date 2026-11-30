@@ -36,4 +36,4 @@ ln -s "/absolute/path/to/existing/dama/data" "$HOME/Library/Application Support/
 
 관리자 계정으로 `Setup.exe`를 실행하고 배포 도메인, 인증서 경로와 Windows 계정 암호를 입력한다. WSL을 처음 설치하는 장비는 재부팅 후 부팅 작업이 설치를 이어간다. 설치 파일에 들어 있는 Dama 빌드를 사용한다. 기존 Windows 서버 설치의 인증서·네트워크 요구 사항은 [Windows 설치 절차](windows-wsl-install.md)를 따른다.
 
-시작 메뉴의 **Dama**에서 상태, 관리 화면, 시작·중지, 설치 복구에 접근한다. Windows의 설치된 앱 목록 또는 시작 메뉴의 **Uninstall Dama**에서 프로그램과 자동 시작 작업을 제거한다. WSL의 Dama 데이터는 보존한다. 이미 설치된 Windows에서 Setup을 다시 실행하면 부팅 작업을 복구한다. 기존 WSL의 서버 버전 교체는 별도의 업데이트 절차가 필요하다.
+시작 메뉴의 **Dama**에서 상태, 관리 화면, 시작·중지, 설치 복구, WSL 저장 경로 이동에 접근한다. **Uninstall Dama**는 Windows 프로그램과 자동 시작 작업을 제거하고 WSL 데이터를 보존한다. Setup이 기존 설치나 보존된 데이터를 발견하면 **데이터를 재사용해 다시 설치**하거나 **기존 데이터를 백업한 뒤 새로 설치**할 수 있다. [Windows 재설치 절차](windows-wsl-install.md#기존-dama-다시-설치)

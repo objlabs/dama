@@ -3,13 +3,14 @@ import type { AddressInfo } from 'node:net';
 import type { ProjectInput, ProjectView, McpServer, ServiceInput, Service, Snapshot, DeploymentPlan, BuildJob } from '../src/types.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { createStore } from '../src/store.js';
 import { createApp } from '../src/server.js';
+import { allocateHostPort } from '../src/deployment-ports.js';
 
 async function setup(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'dama-test-'));
@@ -23,7 +24,7 @@ async function setup(t: TestContext) {
     const res = await fetch(base + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
     return { status: res.status, body: await res.json() as T };
   }
-  return { store, api, base, database };
+  return { store, api, base, database, dir };
 }
 const project: ProjectInput = { name: 'website', kind: 'app', repository: 'https://github.com/example/app', branch: 'main', domain: 'app.example.com' };
 const mcp = { name: 'logs', source: 'external', transport: 'streamable-http', endpoint: 'https://mcp.example.com/mcp', credentialRef: 'env:LOG_TOKEN' };
@@ -91,6 +92,8 @@ test('block cross-origin writes and rebinding; expose only allowlisted static fi
   const home = await fetch(base); assert.equal(home.status, 200); assert.match(home.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
   const html = await home.text();
   assert.match(html, /Dama/);
+  const { version } = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
+  assert.ok(html.includes(`Control plane · v${version}</span>`));
   assert.match(html, /type="module" src="\/app.js"/);
   const bundle = await fetch(base + '/app.js');
   assert.equal(bundle.status, 200);
@@ -221,6 +224,114 @@ test('project Git PAT API creates, rotates and removes credentials without retur
   const removed = await api(endpoint, 'DELETE');
   assert.deepEqual(removed, { status: 200, body: { gitAuth: null } });
   assert.equal((await api(endpoint + '/check', 'POST', {})).status, 400);
+});
+
+test('Forgejo reports unavailable Compose before saving settings and reports Docker connection failures on restart', { skip: process.platform === 'win32' }, async t => {
+  const { api, store, dir } = await setup(t);
+  const docker = join(dir, 'docker');
+  const dataPath = join(dir, 'forgejo');
+  const previousPath = process.env.PATH;
+  process.env.PATH = dir;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  });
+
+  await writeFile(docker, "#!/bin/sh\nprintf '%s\\n' 'docker: compose is not a docker command' >&2\nexit 1\n", { mode: 0o700 });
+  const missing = await api<{ error: string }>('/api/forgejo/start', 'POST', { dataPath });
+  assert.equal(missing.status, 503);
+  assert.match(missing.body.error, /Docker Compose 플러그인/);
+  assert.equal(store.forgejoSettings(), null);
+
+  await mkdir(dataPath);
+  store.configureForgejo(await realpath(dataPath), 3999);
+  await writeFile(docker, `#!/bin/sh
+if [ "$2" = version ]; then exit 0; fi
+printf '%s\\n' 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock' >&2
+exit 1
+`);
+  const unavailable = await api<{ error: string }>('/api/forgejo/start', 'POST', {});
+  assert.equal(unavailable.status, 503);
+  assert.match(unavailable.body.error, /Docker 엔진에 연결할 수 없습니다/);
+  assert.equal(store.forgejoSettings()?.port, 3999);
+});
+
+test('Forgejo distinguishes onboarding, temporary startup and a stuck HTTP listener', { skip: process.platform === 'win32' }, async t => {
+  const { api, store, dir } = await setup(t);
+  let response: 'setup' | 'ready' | 'private' | 'private-unhealthy' | 'offline' = 'setup';
+  const forgejo = createServer((req, res) => {
+    if (response === 'offline') { res.destroy(); return; }
+    if (response === 'private-unhealthy' && req.url === '/api/healthz') {
+      res.writeHead(503).end();
+      return;
+    }
+    if ((response === 'private' || response === 'private-unhealthy') && req.url !== '/api/healthz') {
+      res.writeHead(403).end();
+      return;
+    }
+    if (req.url === '/api/healthz' || response === 'ready') {
+      res.end(JSON.stringify(req.url === '/api/healthz' ? { status: 'pass' } : { version: '17.0.2' }));
+    } else { res.writeHead(404).end(); }
+  });
+  const port = await allocateHostPort('web', async port => {
+    forgejo.listen(port, '127.0.0.1');
+    await once(forgejo, 'listening');
+    return true;
+  });
+  t.after(() => new Promise<void>(resolve => forgejo.close(() => resolve())));
+  const dataPath = await realpath(dir);
+  store.configureForgejo(dataPath, port);
+
+  const previousPath = process.env.PATH;
+  process.env.PATH = dir;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  });
+  const docker = join(dir, 'docker');
+  function fakeDocker(startedAt: string) {
+    return writeFile(docker, `#!/bin/sh
+case "$*" in
+  'compose version') exit 0 ;;
+  *' ps --all --quiet forgejo') printf '%s\\n' 'f012345678ab' ;;
+  'inspect '*) printf '%s\\n' '${JSON.stringify({ Status: 'running', StartedAt: startedAt, ExitCode: 0 })}' ;;
+  *' port forgejo 3000') printf '%s\\n' "127.0.0.1:$DAMA_FORGEJO_PORT" ;;
+  *' logs --no-color --tail 30 forgejo') printf '%s\\n' 'Listen: http://0.0.0.0:3000' 'Listen: http://0.0.0.0:3999' ;;
+  'exec f012345678ab wget '*) exit 0 ;;
+  'logs --tail 25 --timestamps f012345678ab') printf '%s\\n' 'permission denied opening database' 'token=private-credential' >&2 ;;
+  *' up -d --force-recreate forgejo') exit 0 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  }
+  await fakeDocker(new Date().toISOString());
+  assert.equal((await api<{ state: string }>('/api/forgejo')).body.state, 'setup');
+  response = 'ready';
+  assert.equal((await api<{ state: string }>('/api/forgejo')).body.state, 'ready');
+  response = 'offline';
+  assert.equal((await api<{ state: string }>('/api/forgejo')).body.state, 'starting');
+  await fakeDocker(new Date(Date.now() - 60_000).toISOString());
+  response = 'private';
+  assert.equal((await api<{ state: string }>('/api/forgejo')).body.state, 'ready');
+  const privateDiagnostic = await api<{ output: string }>('/api/forgejo/diagnostics');
+  assert.match(privateDiagnostic.body.output, /버전 API: HTTP 403/);
+  assert.match(privateDiagnostic.body.output, /로그인이 필요합니다/);
+  response = 'private-unhealthy';
+  assert.equal((await api<{ state: string }>('/api/forgejo')).body.state, 'unavailable');
+  response = 'offline';
+  const stuck = await api<{ state: string; message: string }>('/api/forgejo');
+  assert.equal(stuck.body.state, 'unavailable');
+  assert.match(stuck.body.message, /내부 포트/);
+  const diagnostic = await api<{ output: string }>('/api/forgejo/diagnostics');
+  assert.equal(diagnostic.status, 200);
+  assert.match(diagnostic.body.output, /컨테이너 내부 HTTP: 응답 정상/);
+  assert.match(diagnostic.body.output, /Dama에서 HTTP: 연결 실패/);
+  assert.match(diagnostic.body.output, /permission denied opening database/);
+  assert.doesNotMatch(diagnostic.body.output, /private-credential/);
+
+  response = 'ready';
+  assert.equal((await api<{ state: string }>('/api/forgejo/start', 'POST', {})).body.state, 'ready');
+  assert.equal(store.forgejoSettings()?.dataPath, dataPath);
 });
 
 test('Forgejo project credentials are restricted to the configured local origin', async t => {

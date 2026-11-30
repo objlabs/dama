@@ -3,7 +3,7 @@ import type { Store } from './store.js';
 import type { JsonObject, ResourceType } from './types.js';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { mkdirSync, chmodSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStore } from './store.js';
@@ -86,6 +86,7 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
       const proxyAction = path.match(/^\/api\/nginx\/(start|stop|restart|reload|validate|apply|rollback|logs|timer|private|issue|renew|bind)$/);
       if (req.method === 'POST' && proxyAction) return json(200, { output: await proxy.action(proxyAction[1], await readJson(req)) });
       if (req.method === 'GET' && path === '/api/forgejo') return json(200, await forgejo.status());
+      if (req.method === 'GET' && path === '/api/forgejo/diagnostics') return json(200, { output: await forgejo.diagnostics() });
       if (req.method === 'POST' && path === '/api/forgejo/start') return json(200, await forgejo.start((await readJson(req)).dataPath));
       if (req.method === 'POST' && path === '/api/forgejo/stop') return json(200, await forgejo.stop());
       if (req.method === 'PUT' && path === '/api/forgejo/token') return json(200, await forgejo.saveToken((await readJson(req)).token));
@@ -170,7 +171,8 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
     }
   });
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+const entry = process.argv[1];
+if (entry && existsSync(entry) && import.meta.url === pathToFileURL(realpathSync(entry)).href) {
   const database = resolve(process.env.DAMA_DB ?? 'data/dama.sqlite');
   mkdirSync(dirname(database), { recursive: true, mode: 0o700 });
   const store = createStore(database);

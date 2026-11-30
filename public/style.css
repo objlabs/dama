@@ -24,4 +24,4 @@
 .nginx-panel .git-actions{flex-wrap:wrap}
 .nginx-panel details{margin-top:12px}
 .nginx-panel summary{font-size:11px;cursor:pointer;color:var(--green)}
-.nginx-output{max-height:22rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;background:#f5f7f1;padding:10px;border-radius:6px}
+.nginx-output,.forgejo-output{max-height:22rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;background:#f5f7f1;padding:10px;border-radius:6px}

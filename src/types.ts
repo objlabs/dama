@@ -9,7 +9,11 @@ export interface ProjectInput { name: string; kind: ProjectKind; repository: str
 export interface Project extends ProjectInput { id: string; createdAt: string }
 export type GitProvider = 'github' | 'gitlab' | 'forgejo';
 export type ForgejoSettings = { dataPath: string; port: number; owner: string | null };
-export type ForgejoStatus = { settings: ForgejoSettings | null; defaultPath: string; url: string | null; state: 'unconfigured' | 'starting' | 'setup' | 'ready' | 'stopped' | 'unavailable' };
+export type ForgejoStatus = {
+  settings: ForgejoSettings | null; defaultPath: string; url: string | null;
+  state: 'unconfigured' | 'starting' | 'setup' | 'ready' | 'stopped' | 'unavailable';
+  message?: string;
+};
 export type ForgejoRepository = { name: string; fullName: string; cloneUrl: string; branch: string; private: boolean; empty: boolean };
 export type NginxSite = { domain: string; target: string; port: number; tls: 'http' | 'private' | 'existing' | 'acme' };
 export type NginxState = {

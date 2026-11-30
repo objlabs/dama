@@ -6,10 +6,12 @@ param(
     [string] $CertDirectory,
     [string] $Route53Email,
     [string] $AwsCredentialsFile,
+    [string] $WslDirectory,
     [ValidatePattern('^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$')]
     [string] $ListenAddress = '0.0.0.0',
     [switch] $Resume,
-    [switch] $RepairStartup
+    [switch] $RepairStartup,
+    [switch] $Reinstall
 )
 
 Set-StrictMode -Version Latest
@@ -17,17 +19,38 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $distribution = 'Dama'
 $stateDirectory = Join-Path $env:LOCALAPPDATA 'Dama\setup'
+$defaultWslDirectory = Join-Path $env:LOCALAPPDATA 'Dama\wsl'
 $stateFile = Join-Path $stateDirectory 'settings.json'
 $resumeTask = 'Dama-Install-Resume'
 $startTask = 'Dama-WSL'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+if ($Reinstall -and (-not $Resume -or $RepairStartup)) { throw 'Reinstall requires -Resume.' }
 
 function Invoke-Wsl {
     param([string[]] $Arguments)
     & $wsl @Arguments
     if ($LASTEXITCODE -ne 0) { throw "WSL failed ($LASTEXITCODE). See the preceding output." }
+}
+
+function Confirm-WslDirectory {
+    param([string] $Path)
+    $Path = $Path.Trim().Trim('"')
+    if ($Path -notmatch '^[A-Za-z]:\\' -or $Path.Substring(2) -match '[<>:"|?*]') {
+        throw 'Enter a full path on a Windows drive, for example F:\Docker\wsl\Dama.'
+    }
+    $Path = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($Path.Length -le 2) { throw 'Choose a dedicated folder on the drive.' }
+    return $Path
+}
+
+function Assert-EmptyWslDirectory {
+    param([string] $Path)
+    if ((Test-Path -LiteralPath $Path) -and
+        (-not (Test-Path -LiteralPath $Path -PathType Container) -or @(Get-ChildItem -LiteralPath $Path -Force).Count)) {
+        throw "The WSL location must be a new or empty folder: $Path"
+    }
 }
 
 function ConvertTo-LinuxPath {
@@ -71,6 +94,9 @@ if ($Resume -or $RepairStartup) {
     $CertDirectory = $configuration.CertDirectory
     $Route53Email = $configuration.Route53Email
     $AwsCredentialsFile = $configuration.AwsCredentialsFile
+    $WslDirectory = if ($configuration.PSObject.Properties['WslDirectory'] -and $configuration.WslDirectory) {
+        Confirm-WslDirectory $configuration.WslDirectory
+    } else { $defaultWslDirectory }
     if ($configuration.PSObject.Properties['ListenAddress']) { $ListenAddress = $configuration.ListenAddress }
     if ($configuration.PSObject.Properties['DeploymentDomain'] -and $configuration.DeploymentDomain) {
         $DeploymentDomain = Confirm-DeploymentDomain $configuration.DeploymentDomain
@@ -83,6 +109,12 @@ if ($Resume -or $RepairStartup) {
     }
     if (-not $DeploymentDomain) { $DeploymentDomain = Read-Host 'Deployment domain (example: apps.example.com)' }
     $DeploymentDomain = Confirm-DeploymentDomain $DeploymentDomain
+    if (-not $PSBoundParameters.ContainsKey('WslDirectory')) {
+        $WslDirectory = Read-Host "Dama WSL storage folder (Enter for $defaultWslDirectory)"
+    }
+    if ([string]::IsNullOrWhiteSpace($WslDirectory)) { $WslDirectory = $defaultWslDirectory }
+    $WslDirectory = Confirm-WslDirectory $WslDirectory
+    Assert-EmptyWslDirectory $WslDirectory
     if (-not $CertDirectory -and -not $Route53Email) {
         $CertDirectory = Read-Host 'Folder containing fullchain.pem and privkey.pem (Windows path)'
     }
@@ -110,10 +142,17 @@ if ($Resume -or $RepairStartup) {
         CertDirectory = $CertDirectory
         Route53Email = $Route53Email
         AwsCredentialsFile = $AwsCredentialsFile
+        WslDirectory = $WslDirectory
     } | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding UTF8
 }
 
-if (Test-Path -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'prebuilt/src/server.js')) {
+$payload = Split-Path $PSScriptRoot -Parent
+if ($Reinstall -and $payload -ne $stateDirectory) {
+    foreach ($name in @('src', 'public', 'scripts', 'test', 'deploy', 'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.base.json', 'tsconfig.browser.json')) {
+        Copy-Item -LiteralPath (Join-Path $payload $name) -Destination $stateDirectory -Recurse -Force
+    }
+}
+if (Test-Path -LiteralPath (Join-Path $payload 'prebuilt/src/server.js')) {
     $compiled = Join-Path (Split-Path $PSScriptRoot -Parent) 'prebuilt'
     if ($compiled -ne (Join-Path $stateDirectory 'prebuilt')) {
         Copy-Item -LiteralPath $compiled -Destination $stateDirectory -Recurse -Force
@@ -198,6 +237,7 @@ if (-not $bootTasksRegistered -or $RepairStartup) {
     CertDirectory = $CertDirectory
     Route53Email = $Route53Email
     AwsCredentialsFile = $AwsCredentialsFile
+    WslDirectory = $WslDirectory
     ListenAddress = $ListenAddress
     AcceptAcmeTerms = $acceptTerms
     BootTasksRegistered = $bootTasksRegistered
@@ -230,13 +270,15 @@ try {
     Write-Host '[Dama] Installing/updating WSL'
     & $wsl --version *> $null
     if ($LASTEXITCODE -ne 0) { Invoke-Wsl -Arguments @('--install', '--no-distribution', '--web-download') }
-    Invoke-Wsl -Arguments @('--update', '--web-download')
+    if (-not $Reinstall) { Invoke-Wsl -Arguments @('--update', '--web-download') }
     Invoke-Wsl -Arguments @('--version')
     $installed = @((Invoke-Wsl -Arguments @('--list', '--quiet')) | ForEach-Object { ($_ -replace "`0", '').Trim() })
     $ownership = Join-Path $stateDirectory 'distribution-owned'
     if ($installed -contains $distribution) {
         if (-not (Test-Path -LiteralPath $ownership)) { throw 'A WSL distribution named Dama already exists. Its owner must resolve the name conflict.' }
     } else {
+        if ($Reinstall) { throw 'The existing Dama WSL distribution was not found.' }
+        Assert-EmptyWslDirectory $WslDirectory
         Write-Host '[Dama] Downloading and verifying the Ubuntu 24.04 WSL image'
         $architecture = switch ([int]$processor.Architecture) {
             9 { 'amd64' }
@@ -257,22 +299,24 @@ try {
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $match.Groups[1].Value) {
             throw 'Ubuntu image checksum mismatch. Run with -Resume to retry.'
         }
-        $installDirectory = Join-Path $env:LOCALAPPDATA 'Dama\wsl'
-        New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
+        [IO.Directory]::CreateDirectory($WslDirectory) | Out-Null
         # This reservation also lets a retry recover an interrupted import.
         New-Item -ItemType File -Path $ownership -Force | Out-Null
-        Invoke-Wsl -Arguments @('--import', $distribution, $installDirectory, $archive, '--version', '2')
+        Invoke-Wsl -Arguments @('--import', $distribution, $WslDirectory, $archive, '--version', '2')
         Remove-Item -LiteralPath $archive
     }
 
     $linuxSource = ConvertTo-LinuxPath $stateDirectory
-    Write-Host '[Dama] Preparing systemd'
-    Invoke-Wsl -Arguments @('-d', $distribution, '-u', 'root', '--exec', 'bash', "$linuxSource/scripts/setup-wsl.sh", 'prepare')
-    Invoke-Wsl -Arguments @('--terminate', $distribution)
-    Start-Sleep -Seconds 3
+    if (-not $Reinstall) {
+        Write-Host '[Dama] Preparing systemd'
+        Invoke-Wsl -Arguments @('-d', $distribution, '-u', 'root', '--exec', 'bash', "$linuxSource/scripts/setup-wsl.sh", 'prepare')
+        Invoke-Wsl -Arguments @('--terminate', $distribution)
+        Start-Sleep -Seconds 3
+    }
     Invoke-Wsl -Arguments @('-d', $distribution, '-u', 'root', '--exec', 'bash', '-c', 'for attempt in {1..60}; do test -d /run/systemd/system && exit 0; sleep 1; done; exit 1')
 
-    $installArguments = @('-d', $distribution, '-u', 'root', '--exec', 'bash', "$linuxSource/scripts/setup-wsl.sh", 'install', $linuxSource)
+    $operation = if ($Reinstall) { 'reinstall' } else { 'install' }
+    $installArguments = @('-d', $distribution, '-u', 'root', '--exec', 'bash', "$linuxSource/scripts/setup-wsl.sh", $operation, $linuxSource)
     if (-not $DeploymentDomain) { throw 'Resume with -DeploymentDomain for a setup staged by an older installer.' }
     $installArguments += $DeploymentDomain
     if ($Route53Email) {
@@ -283,6 +327,8 @@ try {
     Invoke-Wsl -Arguments $installArguments
 
     New-Item -ItemType File -Path (Join-Path $stateDirectory 'installed') -Force | Out-Null
+    if ($Reinstall) { Enable-ScheduledTask -TaskName $startTask | Out-Null }
+    $startedAt = [DateTime]::UtcNow
     Start-ScheduledTask -TaskName $startTask
     $ready = $false
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
@@ -298,7 +344,8 @@ try {
         $statusFile = Join-Path $stateDirectory 'runtime-status.json'
         try {
             $status = Get-Content -LiteralPath $statusFile -Raw -ErrorAction Stop | ConvertFrom-Json
-            if ($status.Ready -and $status.SessionId -eq 0 -and ([DateTime]$status.WindowsBootTime).ToUniversalTime() -eq $expectedBootTime) {
+            if ($status.Ready -and $status.SessionId -eq 0 -and ([DateTime]$status.WindowsBootTime).ToUniversalTime() -eq $expectedBootTime -and
+                (-not $Reinstall -or ([DateTime]$status.UpdatedAt).ToUniversalTime() -ge $startedAt)) {
                 $networkReady = $true
                 break
             }
@@ -306,7 +353,7 @@ try {
         Start-Sleep -Seconds 2
     }
     if (-not $networkReady) { throw 'The boot supervisor did not verify HTTPS forwarding. See runtime.log.' }
-    Unregister-ScheduledTask -TaskName $resumeTask -Confirm:$false
+    Unregister-ScheduledTask -TaskName $resumeTask -Confirm:$false -ErrorAction SilentlyContinue
     Write-Host 'Dama is ready at http://127.0.0.1:3100. The boot task is configured to start WSL and HTTPS before Windows sign-in. Verify it with a Windows reboot.'
     Write-Host "Setup log: $stateDirectory\install.log"
 } finally {

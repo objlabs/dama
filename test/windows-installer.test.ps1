@@ -9,6 +9,11 @@ $originalCommands = $env:DAMA_TEST_COMMANDS
 $global:DamaTestEvents = [Collections.Generic.List[string]]::new()
 $global:DamaTestPendingReboot = $true
 $global:DamaTestFailWsl = $false
+$global:DamaTestRegistered = $false
+$global:DamaTestDistroStopped = $false
+$global:DamaTestTerminateRace = $false
+$global:DamaTestSharingViolation = $false
+$global:DamaTestInvalidBackup = $false
 $global:DamaTestConflict = $false
 $global:DamaTestPasswordPrompts = 0
 $global:DamaTestSessionId = 0
@@ -60,12 +65,15 @@ function Start-ScheduledTask {
     param($TaskName)
     $global:DamaTestEvents.Add("start $TaskName")
     if ($TaskName -eq 'Dama-WSL') {
-        @{ Ready=$true; SessionId=$global:DamaTestSessionId; WindowsBootTime=[DateTime]::Today.ToUniversalTime().ToString('o') } | ConvertTo-Json |
+        @{ Ready=$true; SessionId=$global:DamaTestSessionId; UpdatedAt=[DateTime]::UtcNow.ToString('o'); WindowsBootTime=[DateTime]::Today.ToUniversalTime().ToString('o') } | ConvertTo-Json |
             Set-Content (Join-Path $env:LOCALAPPDATA 'Dama/setup/runtime-status.json')
     }
 }
 function Unregister-ScheduledTask { param($TaskName,[switch]$Confirm) $global:DamaTestEvents.Add("remove $TaskName") }
-function Stop-ScheduledTask { param($TaskName,$ErrorAction) }
+function Stop-ScheduledTask { param($TaskName,$ErrorAction) $global:DamaTestEvents.Add("stop $TaskName") }
+function Get-ScheduledTask { param($TaskName) @{ State = 'Running' } }
+function Disable-ScheduledTask { param($TaskName) $global:DamaTestEvents.Add("disable $TaskName") }
+function Enable-ScheduledTask { param($TaskName) $global:DamaTestEvents.Add("enable $TaskName") }
 function Start-Transcript { param($Path,[switch]$Append) }
 function Stop-Transcript {}
 function Start-Sleep {
@@ -90,9 +98,25 @@ function Get-ItemProperty { param($Path,$Name,$ErrorAction) }
 function icacls.exe { $global:LASTEXITCODE=0 }
 function Read-Host {
     param($Prompt,[switch]$AsSecureString)
+    if ($Prompt -like 'New Dama WSL folder*') { return $global:DamaTestMoveDestination }
     if (-not $AsSecureString) { throw 'Unexpected interactive prompt during setup.' }
     $global:DamaTestPasswordPrompts++
     ConvertTo-SecureString 'synthetic-test-password' -AsPlainText -Force
+}
+function Get-ChildItem {
+    if ($args[0] -eq 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss') {
+        $entry = [pscustomobject]@{}
+        $entry | Add-Member ScriptMethod GetValue {
+            param($Name)
+            switch ($Name) {
+                DistributionName { 'Dama' }
+                Version { 2 }
+                BasePath { $global:DamaTestMoveSource }
+            }
+        }
+        return $entry
+    }
+    Microsoft.PowerShell.Management\Get-ChildItem @args
 }
 function Invoke-WebRequest {
     param([switch]$UseBasicParsing,$Uri,$OutFile)
@@ -110,6 +134,37 @@ function wsl.exe {
     if ($global:DamaTestFailWsl) { $global:LASTEXITCODE=7; return }
     Add-Content $env:DAMA_TEST_COMMANDS ($arguments -join '|')
     if ($arguments -contains 'wslpath') { '/mnt/c/Dama setup' }
+    if ($arguments -contains '--help') { '--move <Location>' }
+    if ($arguments -contains '--running' -and -not $global:DamaTestDistroStopped) { 'Dama' }
+    if ($arguments -contains '--terminate' -and $global:DamaTestTerminateRace) {
+        $global:DamaTestDistroStopped=$true
+        $global:LASTEXITCODE=1
+        'WSL distribution is already stopped'
+        return
+    }
+    if ($global:DamaTestRegistered -and $arguments -contains '--list' -and $arguments -notcontains '--running') { 'Dama' }
+    if ($arguments -contains '--export') {
+        if ($global:DamaTestExportFailure) {
+            $global:LASTEXITCODE=8
+            'Wsl/ExportDistro/ERROR_DISK_FULL'
+            return
+        }
+        if ($global:DamaTestSharingViolation) {
+            $global:DamaTestSharingViolation=$false
+            $global:LASTEXITCODE=8
+            'Wsl/ExportDistro/ERROR_SHARING_VIOLATION'
+            return
+        }
+        if ($global:DamaTestInvalidBackup) {
+            Set-Content -LiteralPath $arguments[2] -Value 'Incomplete export' -Encoding Ascii
+            return
+        }
+        Copy-Item -LiteralPath (Join-Path $global:DamaTestMoveSource 'ext4.vhdx') -Destination $arguments[2]
+    }
+    if ($arguments -contains '--move') {
+        Move-Item -LiteralPath $global:DamaTestMoveSource -Destination $arguments[-1]
+        $global:DamaTestMoveSource = $arguments[-1]
+    }
     if ($arguments -contains 'eth0') {
         $global:DamaTestIpCalls++
         if ($global:DamaTestIpCalls -le 2) { '2: eth0 inet 172.20.0.2/20' }
@@ -148,7 +203,7 @@ try {
     $env:LOCALAPPDATA = "$fixture/local"
     $env:SystemRoot = "$fixture/windows"
     $env:DAMA_TEST_COMMANDS = "$fixture/commands"
-    foreach ($file in @('install-windows.ps1','start-windows.ps1')) {
+    foreach ($file in @('install-windows.ps1','start-windows.ps1','move-windows-storage.ps1')) {
         $source = Get-Content "$repository/scripts/$file" -Raw
         $tokens=$null; $parseErrors=$null
         [System.Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$parseErrors) > $null
@@ -159,17 +214,24 @@ try {
             $source = $source.Replace('$userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value', '$userSid = "S-1-5-21-123"')
             $source = $source.Replace("Join-Path $" + "env:SystemRoot 'System32\wsl.exe'", "'wsl.exe'")
         }
+        if ($file -eq 'move-windows-storage.ps1') {
+            $source = $source -replace '(?m)^#Requires.*\r?\n', ''
+            $source = $source.Replace('$userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value', '$userSid = "S-1-5-21-123"')
+        }
+        if ($env:OS -ne 'Windows_NT') { $source = $source.Replace("'^[A-Za-z]:\\'", "'^/'") }
         foreach ($name in @('wsl','netsh','curl')) {
             $source = $source.Replace("Join-Path $" + "env:SystemRoot 'System32\$name.exe'", "'$name.exe'")
         }
         [IO.File]::WriteAllText("$fixture/scripts/$file", $source)
     }
-    & "$fixture/scripts/install-windows.ps1" -DeploymentDomain 'Apps.Example.Test' -CertDirectory "$fixture/cert"
+    $selectedStorage = [IO.Path]::GetFullPath("$fixture/WSL/Initial location")
+    & "$fixture/scripts/install-windows.ps1" -DeploymentDomain 'Apps.Example.Test' -CertDirectory "$fixture/cert" -WslDirectory $selectedStorage
     if (Test-Path $env:DAMA_TEST_COMMANDS) { throw 'WSL launched before the required reboot.' }
     if ($global:DamaTestEvents -notcontains 'register Dama-WSL' -or $global:DamaTestEvents -notcontains 'register Dama-Install-Resume') { throw 'Both boot tasks must be registered before reboot.' }
     $settingsPath = Join-Path $env:LOCALAPPDATA 'Dama/setup/settings.json'
     $settings = Get-Content $settingsPath -Raw | ConvertFrom-Json
     if ($settings.DeploymentDomain -ne 'apps.example.test') { throw 'Deployment domain must be normalized and staged before reboot.' }
+    if ($settings.WslDirectory -ne $selectedStorage) { throw 'Storage selection was not staged before reboot.' }
     if (-not (Test-Path (Join-Path $settings.CertDirectory 'privkey.pem'))) { throw 'Certificate must be staged before reboot.' }
     if ((Get-Content $settingsPath -Raw) -match 'synthetic-test-password') { throw 'Windows password leaked into settings.' }
     'PASS boot tasks and local inputs are prepared before the required reboot'
@@ -179,6 +241,7 @@ try {
     if ($global:DamaTestPasswordPrompts -ne 1) { throw 'Resume must run without a password prompt.' }
     $commands = Get-Content $env:DAMA_TEST_COMMANDS -Raw
     if ($commands -notmatch '--import\|Dama' -or $commands -notmatch '--version\|2') { throw 'WSL 2 import is missing.' }
+    if (-not $commands.Contains("--import|Dama|$selectedStorage|")) { throw 'Resume did not pass the selected storage folder to WSL.' }
     if ($commands -notmatch 'install\|/mnt/c/Dama setup\|apps\.example\.test\|certificate\|/mnt/c/Dama setup') {
         throw 'The deployment domain and spaced paths were not preserved as arguments.'
     }
@@ -220,6 +283,98 @@ try {
     if ($proxyCalls.Count -ne 6 -or $global:DamaTestReadyPolls -ne 2) { throw 'Supervisor failed to recover forwarding and observe both ready states.' }
     if ($proxyCalls[-1] -notmatch 'connectaddress=172.20.0.3') { throw 'Forwarding did not follow the changed WSL address.' }
     'PASS boot supervisor retries failed forwarding and refreshes it after a WSL IP change'
+
+    $global:DamaTestRuntime=$false
+    $global:DamaTestMoveSource=$selectedStorage
+    $global:DamaTestMoveDestination=[IO.Path]::GetFullPath("$fixture/WSL/New location")
+    $global:DamaTestExportFailure=$true
+    Set-Content (Join-Path $selectedStorage 'ext4.vhdx') 'vhdxfileDama test disk' -Encoding Ascii
+    Clear-Content $env:DAMA_TEST_COMMANDS
+    $global:DamaTestEvents.Clear()
+    try {
+        & "$fixture/scripts/move-windows-storage.ps1"
+        throw 'Expected a backup error.'
+    } catch {
+        if ($_.Exception.Message -notlike 'Backing up*failed*') { throw }
+    }
+    if ((Get-Content $env:DAMA_TEST_COMMANDS -Raw) -match '--move\|' -or
+        $global:DamaTestEvents -notcontains 'start Dama-WSL' -or
+        -not (Test-Path (Join-Path $selectedStorage 'ext4.vhdx'))) { throw 'Backup failure must preserve the old disk and resume Dama.' }
+    'PASS backup failure leaves the disk in place and restarts Dama'
+
+    $global:DamaTestExportFailure=$false
+    Clear-Content $env:DAMA_TEST_COMMANDS
+    $global:DamaTestEvents.Clear()
+    & "$fixture/scripts/move-windows-storage.ps1"
+    $commands = Get-Content $env:DAMA_TEST_COMMANDS -Raw
+    $settings = Get-Content $settingsPath -Raw | ConvertFrom-Json
+    if ($commands -notmatch '(?s)--terminate\|Dama.*--export\|Dama.*--manage\|Dama\|--move' -or
+        $settings.WslDirectory -ne $global:DamaTestMoveDestination -or
+        $global:DamaTestEvents -notcontains 'start Dama-WSL') { throw 'Storage move did not verify, persist or restart as expected.' }
+    $backup = Get-ChildItem -LiteralPath "$fixture/WSL" -Recurse -Filter Dama.vhdx
+    if (-not $backup -or (Get-Content -LiteralPath $backup.FullName) -ne 'vhdxfileDama test disk') { throw 'The retained backup is invalid.' }
+    'PASS Dama backs up, moves, persists the new location and verifies restart'
+
+    $global:DamaTestRegistered=$true
+    Clear-Content $env:DAMA_TEST_COMMANDS
+    & "$fixture/scripts/install-windows.ps1" -Resume -Reinstall
+    $commands = Get-Content $env:DAMA_TEST_COMMANDS -Raw
+    if ($commands -notmatch 'setup-wsl\.sh\|reinstall\|' -or $commands -match '--import\||--unregister\||--update\|') {
+        throw 'Reinstall must replace the release in the existing WSL distribution.'
+    }
+    'PASS reinstall uses the existing WSL installation'
+
+    $manager = Get-Content "$repository/deploy/installer/windows/manage.ps1" -Raw
+    $manager = $manager -replace '(?m)^#Requires.*\r?\n', ''
+    if ($env:OS -ne 'Windows_NT') { $manager = $manager.Replace("'^[A-Za-z]:\\'", "'^/'") }
+    $manager = $manager.Replace('Join-Path $env:SystemRoot ''System32\wsl.exe''', '''wsl.exe''')
+    $manager = $manager.Replace('$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value', '$sid = "S-1-5-21-123"')
+    New-Item -ItemType Directory "$fixture/payload/scripts" -Force > $null
+    Set-Content "$fixture/manage.ps1" $manager
+    Set-Content "$fixture/payload/scripts/install-windows.ps1" '$global:DamaTestEvents.Add("fresh installer")'
+    function Read-Host { return "$fixture/Fresh backup" }
+    $global:DamaTestExportFailure=$true
+    Clear-Content $env:DAMA_TEST_COMMANDS
+    try {
+        & "$fixture/manage.ps1" -Action Fresh
+        throw 'Expected fresh backup to fail.'
+    } catch {
+        if ($_.Exception.Message -notlike 'WSL did not create*') { throw }
+    }
+    if ((Get-Content $env:DAMA_TEST_COMMANDS -Raw) -match '--unregister\|' -or -not (Test-Path $settingsPath)) {
+        throw 'A failed fresh backup must leave the installed WSL and settings in place.'
+    }
+    $freshLog = Join-Path $env:LOCALAPPDATA 'Dama/fresh-install.log'
+    if ((Get-Content $freshLog -Raw) -notmatch 'WSL exit code 8.*ERROR_DISK_FULL') {
+        throw 'A failed fresh backup must retain the original WSL error in the log.'
+    }
+    'PASS fresh setup preserves the existing installation and reports the WSL backup error'
+
+    $global:DamaTestExportFailure=$false
+    $global:DamaTestInvalidBackup=$true
+    Clear-Content $env:DAMA_TEST_COMMANDS
+    try {
+        & "$fixture/manage.ps1" -Action Fresh
+        throw 'Expected an invalid backup to fail.'
+    } catch {
+        if ($_.Exception.Message -notlike 'WSL did not create*') { throw }
+    }
+    if ((Get-Content $env:DAMA_TEST_COMMANDS -Raw) -match '--unregister\|') { throw 'An invalid VHDX must not allow removing the distribution.' }
+    'PASS fresh setup rejects an invalid backup despite a successful WSL exit code'
+
+    $global:DamaTestInvalidBackup=$false
+    $global:DamaTestTerminateRace=$true
+    $global:DamaTestSharingViolation=$true
+    Clear-Content $env:DAMA_TEST_COMMANDS
+    & "$fixture/manage.ps1" -Action Fresh
+    $commands = Get-Content $env:DAMA_TEST_COMMANDS -Raw
+    if ($commands -notmatch '(?s)--terminate\|Dama.*--export\|Dama.*--export\|Dama.*--unregister\|Dama' -or
+        (Get-Content $freshLog -Raw) -notmatch '(?s)already stopped.*ERROR_SHARING_VIOLATION.*Retrying WSL disk export \(WSL exit code 0\)' -or
+        (Test-Path $settingsPath) -or
+        $global:DamaTestEvents -notcontains 'fresh installer') {
+        throw 'Fresh setup must back up the old data and clear setup state before launching the installer.'
+    }
+    'PASS fresh setup continues after an already stopped WSL and retries a temporary disk lock'
 } finally {
     $env:LOCALAPPDATA=$originalLocal
     $env:SystemRoot=$originalRoot

@@ -12,7 +12,7 @@ case "${1:-}" in
         apt-get -o Dpkg::Options::=--force-confold upgrade -y
         apt-get install -y --no-install-recommends systemd systemd-sysv python3
         ;;
-    install)
+    install|reinstall)
         source_dir=$2
         domain=$3
         mode=$4
@@ -30,24 +30,32 @@ case "${1:-}" in
         else
             build=()
         fi
-        if [[ -f /var/lib/dama/windows-install.complete ]]; then
+        if [[ "$1" == install && -f /var/lib/dama/windows-install.complete ]]; then
             systemctl start docker.service dama.service nginx.service dama-worker.service
             curl -fsS --retry 10 --retry-delay 1 --retry-connrefused --max-time 5 http://127.0.0.1:3100/api/health
             exit
         fi
+        if [[ "$1" == reinstall ]]; then
+            [[ -f /var/lib/dama/windows-install.complete ]] || { echo 'A completed Dama installation is required.' >&2; exit 1; }
+            build+=(--reinstall)
+        fi
         case "$mode" in
             certificate)
                 certificate_dir=$5
-                install -d -m 0700 /etc/ssl/dama
-                install -m 0644 "$certificate_dir/fullchain.pem" /etc/ssl/dama/fullchain.pem
-                install -m 0600 "$certificate_dir/privkey.pem" /etc/ssl/dama/privkey.pem
+                if [[ "$1" == install ]]; then
+                    install -d -m 0700 /etc/ssl/dama
+                    install -m 0644 "$certificate_dir/fullchain.pem" /etc/ssl/dama/fullchain.pem
+                    install -m 0600 "$certificate_dir/privkey.pem" /etc/ssl/dama/privkey.pem
+                fi
                 arguments=(--cert-dir /etc/ssl/dama)
                 ;;
             route53)
                 email=$5
                 credentials=$6
-                install -d -m 0700 /root/.aws
-                install -m 0600 "$credentials" /root/.aws/credentials
+                if [[ "$1" == install ]]; then
+                    install -d -m 0700 /root/.aws
+                    install -m 0600 "$credentials" /root/.aws/credentials
+                fi
                 arguments=(--route53 "$email" --accept-acme-terms)
                 ;;
             *) echo 'Unknown WSL certificate mode.' >&2; exit 1 ;;
@@ -55,5 +63,5 @@ case "${1:-}" in
         bash /opt/dama/source/scripts/install-linux-vm.sh --domain "$domain" "${build[@]}" "${arguments[@]}"
         touch /var/lib/dama/windows-install.complete
         ;;
-    *) echo 'Usage: setup-wsl.sh prepare | install SOURCE DOMAIN certificate DIR | install SOURCE DOMAIN route53 EMAIL CREDENTIALS' >&2; exit 1 ;;
+    *) echo 'Usage: setup-wsl.sh prepare | {install|reinstall} SOURCE DOMAIN {certificate DIR|route53 EMAIL CREDENTIALS}' >&2; exit 1 ;;
 esac

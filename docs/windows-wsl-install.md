@@ -6,12 +6,12 @@ Windows 10 빌드 19041 이상 또는 Windows 11에서 Dama 소스를 내려받�
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
 ```
 
-설치 화면에서 배포용 DNS 이름, 인증서 폴더와 현재 Windows 계정의 암호를 입력한다. 계정 암호는 부팅 시 로그인 화면에서도 작업을 실행하기 위해 Windows 작업 스케줄러에 전달한다. Windows Hello PIN과 계정 암호는 구분된다. 설치 상태 JSON에는 암호를 저장하지 않는다. [Microsoft 작업 실행 계정 설명](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)
+설치 화면에서 배포용 DNS 이름, Dama 전용 WSL 저장 폴더, 인증서 폴더와 현재 Windows 계정의 암호를 입력한다. WSL 저장 폴더는 `F:\Docker\wsl\Dama`처럼 새 폴더나 빈 폴더를 지정한다. Enter를 누르면 `%LOCALAPPDATA%\Dama\wsl`을 사용한다. 재부팅 후에도 선택한 위치로 설치를 이어간다. 계정 암호는 부팅 시 로그인 화면에서도 작업을 실행하기 위해 Windows 작업 스케줄러에 전달한다. Windows Hello PIN과 계정 암호는 구분된다. 설치 상태 JSON에는 암호를 저장하지 않는다. [Microsoft 작업 실행 계정 설명](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)
 
 인증서 폴더에는 입력한 배포 도메인을 포함하는 인증서의 `fullchain.pem`과 `privkey.pem`이 있어야 한다. 경로를 미리 지정할 수도 있다.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -DeploymentDomain apps.example.com -CertDirectory "C:\certificates\example.com"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -DeploymentDomain apps.example.com -CertDirectory "C:\certificates\example.com" -WslDirectory "F:\Docker\wsl\Dama"
 ```
 
 설치 프로그램은 필요한 파일을 로컬에 복사하고 다음 작업을 진행한다.
@@ -44,7 +44,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps
 
 ## 상태 확인과 복구
 
-설치 상태와 로그는 `%LOCALAPPDATA%\Dama\setup`, WSL 디스크는 `%LOCALAPPDATA%\Dama\wsl`에 저장한다. `install.log`는 설치 진행을, `runtime.log`와 `linux-startup-errors.log`는 부팅 복구를 기록한다. `runtime-status.json`에는 준비 상태, 최근 확인 시각, Windows 부팅 시각과 세션 ID를 기록한다.
+설치 상태와 로그는 `%LOCALAPPDATA%\Dama\setup`, WSL 디스크는 설치 시 선택한 폴더에 저장한다. Docker 이미지와 볼륨, Forgejo 기본 저장 폴더도 이 가상 디스크에 들어간다. `install.log`는 설치 진행을, `runtime.log`와 `linux-startup-errors.log`는 부팅 복구를 기록한다. `runtime-status.json`에는 준비 상태, 최근 확인 시각, Windows 부팅 시각과 세션 ID를 기록한다.
 
 중간 실패 후 같은 계정의 관리자 PowerShell에서 저장된 설정으로 다시 실행할 수 있다. 이전 로그인 작업 방식의 설치를 갱신할 때는 새 저장소의 스크립트에 `-Resume`을 전달한다.
 
@@ -59,3 +59,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps
 ```
 
 최종 확인은 Windows를 재부팅한 뒤 로그인 화면에 두고 다른 기기에서 배포 주소를 여는 것이다. 나중에 로그인하여 `runtime-status.json`의 `Ready`, `WindowsBootTime`, `SessionId`와 작업 스케줄러 실행 기록을 확인한다. 설치 파일·계정 정책·네트워크가 해당 서버에서 실제로 동작하는지 이 과정으로 확인한다.
+
+## 기존 Dama를 다른 드라이브로 이동
+
+최신 Windows Setup에서 기존 데이터를 재사용하도록 선택한 뒤, 시작 메뉴의 Dama를 연다. **6. Move Dama storage to another folder**를 선택하고 `F:\Docker\wsl\Dama`처럼 아직 존재하지 않는 폴더를 입력한다.
+
+Dama는 대상 드라이브의 여유 공간을 확인하고 서비스를 잠시 중지한 뒤, 새 폴더 옆에 백업을 남기고 WSL 디스크를 이동한다. 이전에 자동 시작을 사용 중이었다면 서비스를 다시 시작하고 대시보드와 HTTPS 응답을 확인한다. 화면에 새 경로와 백업 위치가 표시된다. [Microsoft WSL 이동 옵션](https://github.com/microsoft/WSL/blob/master/localization/strings/en-US/Resources.resw) · [Microsoft WSL 백업 옵션](https://learn.microsoft.com/en-us/windows/wsl/basic-commands#export-a-distribution)
+
+## 기존 Dama 다시 설치
+
+기존 설치를 소유한 Windows 계정에서 Setup을 열고 아래 두 옵션 중 하나를 선택한다. Windows에서 Dama 프로그램을 먼저 제거했더라도 보존된 설치 데이터가 있으면 같은 화면이 표시된다.
+
+- **Reinstall and reuse existing projects, settings, and storage**는 Dama 실행 파일을 교체하고 기존 WSL 디스크의 프로젝트, 설정, Docker 볼륨과 Forgejo 저장소를 계속 사용한다.
+- **Install fresh after backing up existing data**는 입력한 폴더에 기존 WSL 디스크와 설치 설정을 백업한다. 백업이 성공하면 기존 Dama 배포판을 제거하고 새 배포판을 설치한다. 백업에 실패하면 기존 배포판을 보존한다. WSL 디스크 밖에 직접 지정한 저장 경로의 파일은 기존 위치에 남는다.
+
+새로 설치하다 중단되면 설치 화면에서 `fresh-install.log`를 열 수 있다. 이 로그는 `%LOCALAPPDATA%\Dama`에 저장되며 중단된 단계와 WSL 오류 코드를 기록한다.
