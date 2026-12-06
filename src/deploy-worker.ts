@@ -84,6 +84,19 @@ async function waitForHttp(origin: string, path: string, timeout: number, deploy
 
 class DeploymentRuntimeError extends Error {}
 
+async function containerState(container: string): Promise<{ state: string; exitCode: string } | undefined> {
+  const output = await command('docker', ['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', container], undefined, 2000)
+    .catch(() => '');
+  const match = /^(created|running|paused|restarting|removing|exited|dead) (\d{1,5})$/.exec(output);
+  return match ? { state: match[1], exitCode: match[2] } : undefined;
+}
+
+function stoppedContainer(state: Awaited<ReturnType<typeof containerState>>): string | undefined {
+  return state && (state.state === 'exited' || state.state === 'dead')
+    ? `앱 컨테이너가 종료되었습니다 (종료 코드 ${state.exitCode}). 앱의 시작 명령과 필수 연결 설정을 확인하세요.`
+    : undefined;
+}
+
 async function discoverImagePort(image: string): Promise<string> {
   const output = await command('docker', ['image', 'inspect', '--format',
     '{{json .Config.ExposedPorts}}{{println}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "PORT"}}{{println .}}{{end}}{{end}}', image])
@@ -100,10 +113,12 @@ async function discoverImagePort(image: string): Promise<string> {
     : '이미지의 PORT 또는 EXPOSE에서 포트를 찾지 못했습니다. 서비스의 컨테이너 내부 포트를 입력하세요.');
 }
 
-async function discoverAppRoute(origin: string, plan: DeploymentPlan): Promise<Pick<Release, 'healthPath' | 'upstreamHealthPath' | 'stripPrefix'>> {
+async function discoverAppRoute(origin: string, plan: DeploymentPlan, container: string): Promise<Pick<Release, 'healthPath' | 'upstreamHealthPath' | 'stripPrefix'>> {
   const end = Date.now() + plan.healthCheck.timeoutSeconds * 1000;
   const paths = plan.healthCheck.detectPath ? ['/health', '/healthz', '/readyz', '/health/ready'] : [plan.healthCheck.path.slice(plan.basePath.length)];
   const responses = new Map<string, number>();
+  let nextInspect = 0;
+  let state: Awaited<ReturnType<typeof containerState>>;
   const status = async (path: string) => {
     if (Date.now() >= end) return 0;
     try {
@@ -120,6 +135,12 @@ async function discoverAppRoute(origin: string, plan: DeploymentPlan): Promise<P
     }
   };
   while (Date.now() < end) {
+    if (Date.now() >= nextInspect) {
+      state = await containerState(container);
+      const stopped = stoppedContainer(state);
+      if (stopped) throw new DeploymentRuntimeError(stopped);
+      nextInspect = Date.now() + 2000;
+    }
     for (const path of paths) {
       const healthPath = plan.basePath + path;
       const prefixed = await status(healthPath);
@@ -131,8 +152,16 @@ async function discoverAppRoute(origin: string, plan: DeploymentPlan): Promise<P
     }
     if (Date.now() < end) await delay(250);
   }
+  state = await containerState(container);
+  const stopped = stoppedContainer(state);
+  if (stopped) throw new DeploymentRuntimeError(stopped);
   const details = [...responses].map(([path, code]) => `${path} ${code ? `HTTP ${code}` : '응답 없음'}`).join(' · ');
-  throw new DeploymentRuntimeError(`앱의 상태 확인에 실패했습니다. ${details}`);
+  const summary = state?.state === 'restarting'
+    ? `앱 컨테이너가 재시작을 반복하고 있습니다 (최근 종료 코드 ${state.exitCode}).`
+    : [...responses.values()].some(Boolean)
+      ? '앱은 응답했지만 상태 확인에서 HTTP 2xx를 받지 못했습니다.'
+      : '앱에서 HTTP 응답을 받지 못했습니다. 내부 포트와 0.0.0.0 수신 설정을 확인하세요.';
+  throw new DeploymentRuntimeError(`${summary} ${details}`.trim());
 }
 
 function includeText(releases: Release[]): string {
@@ -257,7 +286,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     store.recordEvidence(job.id, evidence);
 
     const settings = plan.settings;
-    phase = '기존 DB 연결 확인';
+    phase = 'PostgreSQL 연결 확인';
     const dbRef = settings?.databaseRef;
     const managed = dbRef && settings
       ? sharedRuntime(store, dbRef, plan.projectId, settings.environment, 'postgres') : undefined;
@@ -267,6 +296,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     if (settings) {
       for (const [ref, kind] of [[settings.storageRef, 'minio'], [settings.redisRef, 'redis']] as const) {
         if (!ref) continue;
+        phase = kind === 'minio' ? 'MinIO 연결 확인' : 'Redis 연결 확인';
         const binding = sharedRuntime(store, ref, plan.projectId, settings.environment, kind);
         if (!binding?.variables) throw new Error('선택한 공용 자원 연결을 찾지 못했습니다.');
         Object.assign(runtimeEnv, binding.variables);
@@ -302,7 +332,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
       store.recordEvidence(job.id, evidence);
     }
 
-    phase = '컨테이너 상태 확인';
+    phase = '컨테이너 시작';
     log(phase);
     const container = `dama-release-${job.id}`;
     const args = plan.run.argv.slice(1, -1);
@@ -325,16 +355,22 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
       } catch (error) {
         const stderr = error && typeof error === 'object' && 'stderr' in error ? String(error.stderr) : '';
         if (!/address already in use|port is already allocated|ports are not available/i.test(stderr)) {
-          throw new Error('Docker 앱 컨테이너를 시작하지 못했습니다.');
+          const stopped = stoppedContainer(await containerState(container));
+          throw new DeploymentRuntimeError(stopped ?? 'Docker가 앱 컨테이너를 시작하지 못했습니다. Docker와 선택한 공용 환경의 실행 상태를 확인하세요.');
         }
         await removeCandidate(job.id);
         return false;
       }
     });
-    const port = await command('docker', ['port', container, containerPort]);
-    if (port !== `127.0.0.1:${expectedPort}`) throw new Error('Docker의 루프백 포트 할당을 확인할 수 없습니다.');
+    const port = await command('docker', ['port', container, containerPort]).catch(() => '');
+    if (port !== `127.0.0.1:${expectedPort}`) {
+      const stopped = stoppedContainer(await containerState(container));
+      throw new DeploymentRuntimeError(stopped ?? `호스트 포트 ${expectedPort}와 컨테이너 포트 ${containerPort} 연결을 확인할 수 없습니다.`);
+    }
     const upstreamPort = expectedPort;
-    const appRoute = await discoverAppRoute(`http://127.0.0.1:${upstreamPort}`, plan);
+    phase = '컨테이너 상태 확인';
+    log(phase);
+    const appRoute = await discoverAppRoute(`http://127.0.0.1:${upstreamPort}`, plan, container);
 
     phase = 'Nginx 전환';
     log(phase);

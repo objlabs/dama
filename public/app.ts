@@ -489,6 +489,12 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
       <label>기존 DB 연결<select name="databaseRef"><option value="">연결 없음</option></select></label>
       <div class="field-row"><label>공용 MinIO<select name="storageRef"><option value="">연결 없음</option></select></label>
         <label>공용 Redis<select name="redisRef"><option value="">연결 없음</option></select></label></div>
+      <details class="deployment-guide"><summary>DB·MinIO·Redis 연결 방법</summary>
+        <p>공용 환경에서 배포할 환경을 시작하세요. 프로젝트 자원에서 프로젝트와 같은 환경을 선택해 자원을 준비한 뒤, 여기에서 필요한 자원만 선택하세요.</p>
+        <ul><li><strong>PostgreSQL</strong> · 앱에서 <code>DATABASE_URL</code>을 읽습니다. 스키마 변경은 아래 마이그레이션 명령을 사용합니다.</li>
+        <li><strong>MinIO</strong> · 앱에서 <code>S3_ENDPOINT</code>, 버킷과 S3 접근 키를 읽습니다. 엔드포인트는 컨테이너 내부 주소입니다.</li>
+        <li><strong>Redis</strong> · <code>REDIS_URL</code>로 접속하고 <code>REDIS_KEY_PREFIX</code>를 키와 채널 앞에 붙입니다.</li></ul>
+      </details>
       <label>배포 전 마이그레이션 명령 (JSON 배열)<input name="migration" placeholder='["/app/migrate"]' maxlength="8000"></label>
       <label id="test-command-field">test 검증 명령 (JSON 배열)<input name="verification" placeholder='["/app/verify"]' maxlength="8000"></label>
       <label class="checkbox-line"><input type="checkbox" name="portableImage"> test에서 검증한 동일 이미지로 release 배포</label>`;
@@ -654,13 +660,15 @@ document.addEventListener('click', async event => {
         : service ? `${service.dockerfile} · 빌드 컨텍스트 ${service.buildContext}` : '서비스 설정 확인';
       $('#plan-listen-address').textContent = service?.containerPort ? `0.0.0.0:${service.containerPort}` : '이미지에서 자동 확인';
       $('#plan-base-path').textContent = lastPlan.basePath;
-      $('#plan-health-path').textContent = lastPlan.healthCheck.detectPath ? '실행 후 자동 확인' : service?.healthPath ?? lastPlan.healthCheck.path;
+      $('#plan-health-path').textContent = lastPlan.healthCheck.detectPath ? '실행 후 자동 확인' : `${service?.healthPath ?? lastPlan.healthCheck.path} (지정됨)`;
+      $('#plan-environment').textContent = lastPlan.settings?.environment ?? 'dev';
       const form = $<HTMLFormElement>('#queue-build-form');
       form.reset();
       form.hidden = !lastPlan.source.repository;
       const promotion = configurePromotion(lastPlan);
       $('#queue-build-error').hidden = true;
       $<HTMLDialogElement>('#plan-dialog').showModal();
+      void showDeploymentResources(lastPlan);
       if (!form.hidden && !promotion) void loadDeploymentCommits(lastPlan);
     } catch (error) { showError(error); }
   }
@@ -724,6 +732,52 @@ $<HTMLFormElement>('#editor-form').addEventListener('submit', async event => {
 });
 $('#close-plan').onclick = () => $<HTMLDialogElement>('#plan-dialog').close();
 const queueBuildForm = $<HTMLFormElement>('#queue-build-form');
+async function showDeploymentResources(plan: DeploymentPlan) {
+  const list = $('#plan-resource-checks');
+  const settings = plan.settings;
+  const refs = { postgres: settings?.databaseRef, minio: settings?.storageRef, redis: settings?.redisRef };
+  const kinds = Object.keys(refs) as SharedKind[];
+  const render = (statuses: Partial<Record<SharedKind, string>>) => {
+    list.replaceChildren(...kinds.map(kind => {
+      const item = document.createElement('li');
+      item.textContent = `${sharedLabels[kind]} · ${statuses[kind] ?? '연결 안 함'}`;
+      return item;
+    }));
+  };
+  if (!settings || !kinds.some(kind => refs[kind])) { render({}); return; }
+  const pending = Object.fromEntries(kinds.filter(kind => refs[kind]).map(kind => [kind, '확인 중…']));
+  render(pending);
+  const [managed, external] = await Promise.allSettled([
+    request<NonNullable<typeof shared>>('/api/shared-environments'),
+    refs.postgres ? request<{ id: string; environment: string }[]>(`/api/database-connections?projectId=${encodeURIComponent(plan.projectId)}`) : Promise.resolve([])
+  ]);
+  if (lastPlan !== plan || !$<HTMLDialogElement>('#plan-dialog').open) return;
+  const statuses: Partial<Record<SharedKind, string>> = {};
+  for (const kind of kinds) {
+    if (!refs[kind]) continue;
+    if (managed.status === 'rejected') { statuses[kind] = '공용 환경 상태를 확인할 수 없음'; continue; }
+    const resource = managed.value.resources.find(item => item.id === refs[kind] && item.kind === kind
+      && item.projectId === plan.projectId && item.environment === settings.environment);
+    if (!resource && kind === 'postgres' && external.status === 'rejected') {
+      statuses[kind] = 'DB 연결 목록을 확인할 수 없음';
+    } else if (!resource && kind === 'postgres' && external.status === 'fulfilled' &&
+        external.value.some(item => item.id === refs[kind] && item.environment === settings.environment)) {
+      statuses[kind] = '기존 DB 설정됨 · 앱 접속 미확인';
+    } else if (!resource?.ready) {
+      statuses[kind] = '연결할 자원을 확인하세요';
+    } else {
+      const environment = managed.value.environments.find(item => item.environment === settings.environment);
+      const status = environment?.services.find(item => item.kind === kind)?.status;
+      statuses[kind] = status === 'running' ? '공용 환경 실행 중 · 앱 접속 미확인'
+        : status === 'unknown' || !status ? '공용 환경 상태를 확인할 수 없음'
+        : status === 'starting' || status === 'restarting' ? '공용 환경 준비 중'
+        : status === 'unhealthy' ? '공용 환경 상태 검사 실패'
+        : '공용 환경이 실행 중인지 확인하세요';
+    }
+  }
+  render(statuses);
+}
+
 function configurePromotion(plan: DeploymentPlan) {
   const select = $<HTMLSelectElement>('[name=promoteJobId]');
   const commits = $<HTMLSelectElement>('[name=commitSha]');

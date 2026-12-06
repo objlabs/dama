@@ -132,6 +132,8 @@ esac
 
   await t.test('root-mounted images deploy with an inferred port and persisted upstream path', async t => {
     const published = join(root, 'published-port');
+    const reportedState = join(root, 'container-state');
+    await writeFile(reportedState, 'running 0');
     await writeFile(join(bin, 'docker'), `#!/bin/sh
 case "$1" in
   image)
@@ -145,6 +147,7 @@ case "$1" in
     done
     test -s '${published}';;
   port) cat '${published}';;
+  inspect) cat '${reportedState}';;
   stop) ;;
   ps) ;;
   *) exit 91;;
@@ -155,9 +158,17 @@ esac
     const next = store.enqueueBuild(release.id, commit, testJob.id);
     const expectedPath = `/${p.id}/${release.routeSegment}/healthz`;
     const seen: string[] = [];
+    const now = Date.now;
+    let httpFailure = false;
+    let clockOffset = 0;
+    t.mock.method(Date, 'now', () => now() + clockOffset);
     t.mock.method(globalThis, 'fetch', async (input: string) => {
       const request = new URL(input);
       seen.push(request.pathname);
+      if (httpFailure) {
+        clockOffset = 31_000;
+        return new Response('private application response', { status: 503 });
+      }
       if (request.port === '8810') {
         const deploymentId = request.pathname === expectedPath ? next.id : testJob.id;
         return new Response(null, { status: 200, headers: { 'X-Dama-Deployment': deploymentId } });
@@ -171,6 +182,23 @@ esac
     assert.equal(active.stripPrefix, true);
     assert.ok(seen.includes('/healthz'));
     assert.match(await readFile(include, 'utf8'), new RegExp(`proxy_pass http://127\\.0\\.0\\.1:${active.upstreamPort}/;`));
+    const deployedRoutes = await readFile(include, 'utf8');
+    const config = { include, nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'http://127.0.0.1:8810' };
+
+    await writeFile(reportedState, 'exited 78');
+    const stopped = store.enqueueBuild(release.id, commit, testJob.id);
+    await assert.rejects(deployNext(store, config), /종료 코드 78/);
+    assert.match(store.snapshot().buildJobs.find(item => item.id === stopped.id)?.error ?? '', /종료 코드 78/);
+
+    await writeFile(reportedState, 'running 0');
+    httpFailure = true;
+    const unready = store.enqueueBuild(release.id, commit, testJob.id);
+    await assert.rejects(deployNext(store, config), /HTTP 503/);
+    const diagnostic = store.snapshot().buildJobs.find(item => item.id === unready.id)?.error ?? '';
+    assert.match(diagnostic, /앱은 응답했지만.*\/health HTTP 503/);
+    assert.doesNotMatch(diagnostic, /private application response/);
+    assert.equal(await readFile(include, 'utf8'), deployedRoutes);
+    assert.ok(store.activeReleases().some(item => item.deploymentId === next.id));
   });
 });
 

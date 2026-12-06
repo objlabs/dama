@@ -95,6 +95,10 @@ MCP는 Streamable HTTP 연결 메타데이터를 등록합니다. 연결 상태�
 
 서비스의 **배포 계획**에서 커밋을 선택해 작업을 등록하면 워커가 Git 체크아웃, Docker 빌드·실행, 상태 확인, Nginx 경로 전환을 처리합니다. Nginx include와 기존 인증서를 연결하는 방법은 [배포 워커 실행](docs/deployment-worker.md)을 참고하세요. Windows 부팅 작업은 [WSL 자동 설치](docs/windows-wsl-install.md)에서, Hyper-V 구성은 [Linux VM 자동 시작·복구](docs/windows-vm-startup.md)에서 확인하세요.
 
+- [온라인 서비스 배포 표준 초안](docs/online-service-deployment-standard.md)
+- [공용 PostgreSQL·MinIO·Redis 연결 가이드](docs/shared-resources-guide.md)
+- [설치형 바이너리 버전관리 설계](docs/installer-release-design.md)
+
 ## 다음 단계
 
 1. 소유자 인증·세션, 비밀 저장소와 서버 실행 에이전트
@@ -116,7 +120,7 @@ npm run --silent nginx:config -- --bootstrap --domain apps.example.com > /tmp/da
 npm run --silent nginx:config -- deploy/routes.example.json > /tmp/dama-apps.conf
 ```
 
-예시 UUID·포트·기존 인증서 경로를 실제 값으로 변경하고 사용하세요. 같은 프로젝트 UUID에 서비스 경로를 여러 개 등록할 수 있습니다. 앱은 UUID base path를 지원해야 합니다. DNS 수동 설정, Certbot 발급·갱신, Docker 포트 조회와 Nginx 적용 방법은 [도메인·HTTPS 운영](docs/domains-and-tls.md)에 정리했습니다. 이 절차는 운영자가 Nginx 설정과 인증서를 직접 적용할 때 사용합니다. 배포 워커를 연결하면 컨테이너 배포와 Nginx 전환을 처리합니다.
+예시 UUID·포트·기존 인증서 경로를 실제 값으로 변경하고 사용하세요. 같은 프로젝트 UUID에 서비스 경로를 여러 개 등록할 수 있습니다. 수동으로 생성한 예시 설정은 프로젝트 접두사를 앱에 그대로 전달합니다. 배포 워커는 앱의 상태 확인 응답으로 접두사 처리 방식을 결정합니다. DNS 수동 설정, Certbot 발급·갱신, Docker 포트 조회와 Nginx 적용 방법은 [도메인·HTTPS 운영](docs/domains-and-tls.md)에 정리했습니다.
 
 ## 모노레포 사용
 

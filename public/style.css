@@ -14,6 +14,7 @@
 .deployment-guide dl{display:grid;gap:3px 12px;grid-template-columns:max-content minmax(0,1fr);margin:8px 0}
 .deployment-guide dt{font-weight:600}
 .deployment-guide dd{margin:0;overflow-wrap:anywhere}
+.deployment-guide dd ul{margin:0}
 .plan-details{margin:16px 0 0}
 .git-actions,.card-bottom{flex-wrap:wrap;gap:8px}
 .git-actions{display:flex;align-items:center}

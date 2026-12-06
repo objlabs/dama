@@ -84,6 +84,8 @@ DAMA_POSTGRES_PASSWORD_FILE=/absolute/path/dev-postgres-password npm run db:shar
 
 ### 공용 환경 관리
 
+서비스와 자원을 연결하는 화면과 환경변수는 [공용 PostgreSQL·MinIO·Redis 연결 가이드](shared-resources-guide.md)에서 확인할 수 있다.
+
 Dama의 **공용 환경**에서 `dev`, `test`, `release`를 시작하거나 중지하고, 각 프로젝트에 PostgreSQL DB, MinIO 버킷, Redis 사용자를 준비한다. 공용 환경은 기존 `dama-db-<환경>` Compose 프로젝트와 네트워크를 사용한다. PostgreSQL, MinIO, Redis는 각각 영구 볼륨을 사용하며, 앱을 배포하거나 공용 환경을 중지해도 볼륨은 유지한다. 새 환경은 호스트 포트를 열지 않는다.
 
 프로젝트별 DB에는 앱 실행 계정과 스키마 변경 계정을 만든다. MinIO는 프로젝트 전용 버킷과 접근 키를 발급한다. Redis는 전용 사용자에 프로젝트별 키 접두사와 채널 패턴을 적용한다. 서비스 편집에서는 해당 프로젝트와 환경의 준비된 연결을 선택한다. 앱은 PostgreSQL의 `DATABASE_URL`, MinIO의 `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, Redis의 `REDIS_URL`과 `REDIS_KEY_PREFIX`를 사용할 수 있다. Redis 앱은 발급된 접두사를 키와 채널에 붙인다.
