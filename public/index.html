@@ -38,6 +38,34 @@
       <div class="dialog-actions"><button type="button" class="button secondary" id="cancel-dialog">취소</button><button type="submit" class="button primary" id="submit-dialog">등록하기</button></div>
     </form>
   </dialog>
+  <dialog id="installer-dialog" aria-labelledby="installer-title">
+    <div class="dialog-heading"><h2 id="installer-title">설치형 버전</h2><button type="button" class="icon-button" id="close-installer" aria-label="설치형 버전 닫기">×</button></div>
+    <p class="form-error" id="installer-error" role="alert" hidden></p>
+    <p class="field-note" id="installer-message" role="status"></p>
+    <details class="git-auth-panel" id="installer-create-panel">
+      <summary>새 버전 등록</summary>
+      <form id="installer-create">
+        <label>버전<input name="version" placeholder="1.2.3" required maxlength="64" autocomplete="off"></label>
+        <label id="installer-commits-label" hidden>최근 Git 커밋<select id="installer-commits"><option value="">직접 입력</option></select></label>
+        <p class="field-note" id="installer-commit-note" role="status" hidden></p>
+        <label>빌드에 사용한 Git 커밋 SHA<input id="installer-sha" name="commitSha" required minlength="40" maxlength="40" pattern="[0-9a-fA-F]{40}" spellcheck="false" autocomplete="off"></label>
+        <button type="submit" class="button primary">작성 중 버전 만들기</button>
+      </form>
+    </details>
+    <form id="installer-upload" class="deployment-guide" hidden>
+      <label>파일을 추가할 버전<select id="installer-draft" name="releaseId" required></select></label>
+      <label id="installer-drop">설치 파일을 선택하거나 여기에 놓으세요
+        <input type="file" id="installer-file" name="file" accept=".pkg,.exe,.msi" required>
+      </label>
+      <div class="field-row">
+        <label>운영체제<select id="installer-os" name="os" required><option value="">선택</option><option value="macos">macOS</option><option value="windows">Windows</option></select></label>
+        <label>아키텍처<select id="installer-arch" name="arch" required><option value="">선택</option><option value="arm64">ARM64</option><option value="x64">x64</option><option value="universal">Universal</option></select></label>
+      </div>
+      <button type="submit" class="button primary">설치 파일 올리기</button>
+    </form>
+    <div class="panel-heading installer-history-heading"><h3>버전 이력</h3><button type="button" id="installer-refresh" class="text-button">새로고침</button></div>
+    <div id="installer-history"></div>
+  </dialog>
   <dialog id="project-deploy-dialog" aria-labelledby="project-deploy-title">
     <div class="dialog-heading"><h2 id="project-deploy-title">프로젝트 배포</h2><button type="button" class="icon-button" id="close-project-deploy" aria-label="프로젝트 배포 닫기">×</button></div>
     <div class="project-deploy-actions">

@@ -8,6 +8,8 @@ import { configuredDeploymentDomain, projectAddress, serviceAddress } from './ro
 import { migrateDatabase, schemaVersion } from './migrations.js';
 import { deploymentPlan } from './deployment-plan.js';
 import { gitSecrets } from './git-secrets.js';
+import { dirname, resolve } from 'node:path';
+import { installerReleases } from './installer-releases.js';
 
 export function createStore(path: string) {
   const installedDomain = configuredDeploymentDomain();
@@ -199,6 +201,8 @@ export function createStore(path: string) {
     return job;
   }
   return {
+    installers: installerReleases(db, path === ':memory:' ? undefined : resolve(dirname(path), 'installers'),
+      id => requireRecord(getProject(id))),
     getDeploymentDomain,
     setDeploymentDomain(value: unknown) {
       if (!domainEditable) throw new HttpError(409, '운영 서버의 기본 도메인은 설치 설정에서 관리합니다.');
@@ -533,6 +537,7 @@ export function createStore(path: string) {
       if (!table) throw new HttpError(404, '항목을 찾을 수 없습니다.');
       const record = requireRecord(queryOne<{ id: string; name?: string }>(`SELECT * FROM ${table} WHERE id = ?`, id));
       if (type === 'projects' && queryOne('SELECT id FROM shared_resources WHERE projectId=?', id)) throw new HttpError(409, '이 프로젝트의 공용 자원과 데이터를 먼저 정리하세요.');
+      if (type === 'projects' && queryOne('SELECT id FROM installer_releases WHERE projectId=?', id)) throw new HttpError(409, '설치형 버전 기록이 있는 프로젝트는 삭제할 수 없습니다.');
       if (type === 'projects' && db.prepare('SELECT id FROM mcps WHERE projectId = ?').get(id)) throw new HttpError(409, '이 프로젝트가 제공하는 MCP를 먼저 삭제하세요.');
       if (type === 'services' && db.prepare('SELECT id FROM mcps WHERE serviceId = ?').get(id)) throw new HttpError(409, '이 서비스를 제공자로 등록한 MCP를 먼저 삭제하세요.');
       if (type === 'services' || type === 'projects') {

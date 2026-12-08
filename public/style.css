@@ -30,6 +30,19 @@
 #project-deploy-message{color:#526446}
 #deployment-log-dialog{width:min(780px,calc(100% - 30px));max-height:90vh;overflow:auto}
 #deployment-log-dialog [aria-pressed=true]{background:#dce8d7;border-color:#809879}
+#installer-dialog{width:min(680px,calc(100% - 30px));max-height:90vh;overflow:auto}
+.card-bottom{flex-wrap:wrap;gap:4px}
+#installer-dialog details form{margin-top:14px}
+#installer-drop{padding:10px;border:1px dashed var(--line);border-radius:8px}
+#installer-drop.drag-over{outline:2px solid #b6c9a2}
+.installer-history-heading{display:flex;align-items:center;justify-content:space-between}
+.installer-release{overflow-wrap:anywhere}
+.installer-release-header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.installer-release h4{font-size:14px;margin:0}
+.installer-assets{margin:10px 0 0;padding:0;list-style:none}
+.installer-assets li{border-top:1px solid var(--line);padding:9px 0}
+.installer-assets li a{color:inherit;text-decoration:underline}
+.installer-assets code{display:block;overflow-wrap:anywhere}
 #deployment-log-output{min-height:9rem;max-height:56vh;overflow:auto;margin:0;padding:14px;background:#f2f5ef;border-radius:7px;font:12px/1.65 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
 .plan-details{margin:16px 0 0}
 .git-actions,.card-bottom{flex-wrap:wrap;gap:8px}

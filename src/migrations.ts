@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-export const schemaVersion = 13;
+export const schemaVersion = 14;
 
 export function migrateDatabase(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE');
@@ -137,6 +137,30 @@ export function migrateDatabase(db: DatabaseSync): void {
       ALTER TABLE build_jobs ADD COLUMN projectDeploymentId TEXT REFERENCES project_deployments(id) ON DELETE CASCADE;
       ALTER TABLE build_jobs ADD COLUMN staged INTEGER NOT NULL DEFAULT 0 CHECK(staged IN (0,1));
       CREATE INDEX build_project_deployment ON build_jobs(projectDeploymentId);
+    `);
+    if (version < 14) db.exec(`
+      CREATE TABLE IF NOT EXISTS installer_releases (
+        id TEXT PRIMARY KEY,
+        projectId TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+        version TEXT NOT NULL,
+        commitSha TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('draft','published','withdrawn')),
+        createdAt TEXT NOT NULL,
+        publishedAt TEXT,
+        UNIQUE(projectId, version)
+      );
+      CREATE TABLE IF NOT EXISTS installer_assets (
+        id TEXT PRIMARY KEY,
+        releaseId TEXT NOT NULL REFERENCES installer_releases(id) ON DELETE RESTRICT,
+        os TEXT NOT NULL CHECK(os IN ('macos','windows')),
+        arch TEXT NOT NULL CHECK(arch IN ('arm64','x64','universal')),
+        filename TEXT NOT NULL,
+        size INTEGER NOT NULL CHECK(size > 0),
+        sha256 TEXT NOT NULL,
+        createdAt TEXT NOT NULL,
+        UNIQUE(releaseId, os, arch),
+        CHECK(os = 'macos' OR arch != 'universal')
+      );
     `);
     db.exec(`PRAGMA user_version = ${schemaVersion}`);
     db.exec('COMMIT');

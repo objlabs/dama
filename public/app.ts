@@ -1,4 +1,4 @@
-import type { Snapshot, DeploymentPlan, Language, GitAuthSummary, GitCommit, DeployEnvironment, SharedKind, SharedResource, ForgejoStatus, ForgejoRepository, NginxState, ProjectDeployEnvironment, ProjectDeployment, ProjectDeploymentPreview, ProjectView, DeploymentLogs, DeploymentLogView } from '../src/types.js';
+import type { Snapshot, DeploymentPlan, Language, GitAuthSummary, GitCommit, DeployEnvironment, SharedKind, SharedResource, ForgejoStatus, ForgejoRepository, NginxState, ProjectDeployEnvironment, ProjectDeployment, ProjectDeploymentPreview, ProjectView, DeploymentLogs, DeploymentLogView, InstallerAsset, InstallerRelease } from '../src/types.js';
 type EditorType = 'project' | 'service' | 'mcp' | 'binding' | 'git-auth';
 type View = 'overview' | 'projects' | 'services' | 'mcps' | 'connections' | 'activity' | 'shared';
 let state: Snapshot = { deploymentDomain: { domain: '', editable: true }, projects: [], services: [], mcps: [], bindings: [], events: [], buildJobs: [], capabilities: { deployment: false, mcpExecution: false, authentication: false } };
@@ -49,7 +49,10 @@ const titles = {
 };
 const actionNames: Record<string, string> = { 'project.created': '프로젝트 등록', 'project.git_auth_saved': 'Git 인증 저장', 'project.git_auth_deleted': 'Git 인증 해제', 'shared_resource.created': '공용 자원 생성', 'service.created': '서비스 등록', 'service.updated': '서비스 수정', 'services.deleted': '서비스 삭제', 'build.queued': '빌드 작업 등록', 'build.cancelled': '빌드 작업 취소', 'build.deployed': '배포 완료', 'build.failed': '배포 실패', 'mcp.created': 'MCP 등록', 'binding.created': 'MCP 연결', 'projects.deleted': '프로젝트 삭제', 'mcps.deleted': 'MCP 삭제', 'bindings.deleted': '연결 해제' };
 async function request<T = unknown>(path: string, method = 'GET', data?: unknown): Promise<T> {
-  const res = await fetch(path, { method, headers: data ? { 'Content-Type': 'application/json' } : {}, body: data ? JSON.stringify(data) : undefined });
+  const binary = data instanceof Blob;
+  const contentType = binary ? 'application/octet-stream' : 'application/json';
+  const res = await fetch(path, { method, headers: data ? { 'Content-Type': contentType } : {},
+    body: binary ? data : data ? JSON.stringify(data) : undefined });
   const body: unknown = await res.json();
   if (!res.ok) throw new Error(typeof body === 'object' && body !== null && 'error' in body && typeof body.error === 'string' ? body.error : '요청에 실패했습니다.');
   return body as T;
@@ -65,7 +68,7 @@ function empty(icon: string, title: string, copy: string, type: EditorType | '',
 }
 function projectCards() {
   if (!state.projects.length) return empty('▦', '첫 프로젝트를 등록하세요', '운영 중인 앱이나 MCP 서버의 정보를 모아보세요.', 'project', '프로젝트 추가');
-  return `<div class="card-grid">${state.projects.map(p => `<article class="project-card"><div class="card-top"><span class="app-icon">${p.kind === 'mcp' ? '⌘' : '▦'}</span><span class="badge neutral">${state.buildJobs.some(job => job.active && state.services.some(service => service.id === job.serviceId && service.projectId === p.id)) ? '활성 배포 있음' : '미배포'}</span></div><h3>${escape(p.name)}</h3><p class="domain">${escape(p.domain || '커스텀 도메인 미설정')}</p><p class="default-address">기본 주소 · 배포 예정<small>${escape(p.defaultUrl || '기본 배포 도메인 미설정')}</small></p><div class="project-meta"><span>${p.kind === 'mcp' ? 'MCP 서버' : '애플리케이션'}</span><span>⑂ ${escape(p.branch)}</span></div><div class="card-bottom"><span>서비스 ${state.services.filter(item => item.projectId === p.id).length}개</span>${p.repository ? `<button class="button primary small" data-project-deploy="${p.id}">프로젝트 배포</button><button class="text-button" data-open="git-auth" data-project="${p.id}">Git 인증${p.gitAuth ? ' ✓' : ''}</button>` : ''}<button class="text-button" data-open="service" data-project="${p.id}">＋ 서비스</button><button class="text-button danger" data-delete="projects" data-id="${p.id}" data-name="${escape(p.name)}">삭제</button></div></article>`).join('')}</div>`;
+  return `<div class="card-grid">${state.projects.map(p => `<article class="project-card"><div class="card-top"><span class="app-icon">${p.kind === 'mcp' ? '⌘' : '▦'}</span><span class="badge neutral">${state.buildJobs.some(job => job.active && state.services.some(service => service.id === job.serviceId && service.projectId === p.id)) ? '활성 배포 있음' : '미배포'}</span></div><h3>${escape(p.name)}</h3><p class="domain">${escape(p.domain || '커스텀 도메인 미설정')}</p><p class="default-address">기본 주소 · 배포 예정<small>${escape(p.defaultUrl || '기본 배포 도메인 미설정')}</small></p><div class="project-meta"><span>${p.kind === 'mcp' ? 'MCP 서버' : '애플리케이션'}</span><span>⑂ ${escape(p.branch)}</span></div><div class="card-bottom"><span>서비스 ${state.services.filter(item => item.projectId === p.id).length}개</span>${p.repository ? `<button class="button primary small" data-project-deploy="${p.id}">프로젝트 배포</button><button class="text-button" data-open="git-auth" data-project="${p.id}">Git 인증${p.gitAuth ? ' ✓' : ''}</button>` : ''}<button class="text-button" data-project-installers="${p.id}">설치형 버전</button><button class="text-button" data-open="service" data-project="${p.id}">＋ 서비스</button><button class="text-button danger" data-delete="projects" data-id="${p.id}" data-name="${escape(p.name)}">삭제</button></div></article>`).join('')}</div>`;
 }
 
 const languageNames: Record<Language, string> = { python: 'Python', rust: 'Rust', typescript: 'TypeScript' };
@@ -599,6 +602,171 @@ $('#start-project-deploy').onclick = () => void submitProjectDeployment();
 $('#refresh-project-deploy').onclick = () => {
   if (projectDeploymentDialog) void refreshProjectDeployments(projectDeploymentDialog);
 };
+const installerDialog = $<HTMLDialogElement>('#installer-dialog');
+const installerCreate = $<HTMLFormElement>('#installer-create');
+const installerUpload = $<HTMLFormElement>('#installer-upload');
+const installerDraft = $<HTMLSelectElement>('#installer-draft');
+const installerFile = $<HTMLInputElement>('#installer-file');
+const installerOs = $<HTMLSelectElement>('#installer-os');
+const installerArch = $<HTMLSelectElement>('#installer-arch');
+const installerSha = $<HTMLInputElement>('#installer-sha');
+const installerCommits = $<HTMLSelectElement>('#installer-commits');
+const installerDrop = $('#installer-drop');
+const installerStatuses = { draft: '작성 중', published: '공개', withdrawn: '철회' };
+const installerPlatforms = { macos: 'macOS', windows: 'Windows' };
+let installerPath = '';
+let installerBusy = false;
+
+function installerError(error: unknown) {
+  $('#installer-error').textContent = errorMessage(error);
+  $('#installer-error').hidden = false;
+}
+function renderInstallerAsset(base: string, release: InstallerRelease, asset: InstallerAsset) {
+  const filename = escape(asset.filename);
+  const file = release.status === 'published'
+    ? `<a href="${base}/${release.id}/assets/${asset.id}" download>${filename}</a>` : filename;
+  return `<li><strong>${file}</strong><div class="field-note">${installerPlatforms[asset.os]} · ${escape(asset.arch)} · ${asset.size.toLocaleString()} 바이트 · 등록 ${escape(new Date(asset.createdAt).toLocaleString())}</div>
+    <div class="field-note">서명 미검증${asset.os === 'macos' ? ' · 공증 미검증' : ''}</div>
+    <code>SHA-256 ${escape(asset.sha256)}</code></li>`;
+}
+function renderInstallerRelease(base: string, release: InstallerRelease) {
+  const publish = release.status === 'draft' && release.assets.length > 0;
+  const withdraw = release.status === 'published';
+  const action = publish || withdraw
+    ? `<button type="button" class="button secondary small" data-installer-id="${release.id}" data-installer-action="${publish ? 'publish' : 'withdraw'}">${publish ? '공개' : '철회'}</button>` : '';
+  return `<article class="deployment-guide installer-release">
+    <div class="installer-release-header"><h4>${escape(release.version)} <span class="badge neutral">${installerStatuses[release.status]}</span></h4>${action}</div>
+    <p class="field-note">빌드 커밋 <code>${escape(release.commitSha)}</code></p>
+    <p class="field-note">등록 ${escape(new Date(release.createdAt).toLocaleString())}${release.publishedAt ? ' · 공개 ' + escape(new Date(release.publishedAt).toLocaleString()) : ''}</p>
+    ${release.assets.length ? `<ul class="installer-assets">${release.assets.map(asset => renderInstallerAsset(base, release, asset)).join('')}</ul>`
+      : '<p class="field-note">등록된 설치 파일이 없습니다.</p>'}</article>`;
+}
+async function loadInstallerReleases(path: string, selected = installerDraft.value) {
+  const releases = await request<InstallerRelease[]>(path);
+  if (installerPath !== path) return;
+  const drafts = releases.filter(release => release.status === 'draft');
+  installerUpload.hidden = !drafts.length;
+  installerDraft.innerHTML = options(drafts.map(release => ({ id: release.id, name: release.version })));
+  if (drafts.some(release => release.id === selected)) installerDraft.value = selected;
+  const active = releases.filter(release => release.status !== 'withdrawn');
+  const withdrawn = releases.filter(release => release.status === 'withdrawn');
+  const history = active.map(release => renderInstallerRelease(path, release)).join('');
+  $('#installer-history').innerHTML = (history || '<p class="quiet">공개되거나 작성 중인 버전이 없습니다.</p>') +
+    (withdrawn.length ? `<details class="git-auth-panel"><summary>철회한 버전 (${withdrawn.length})</summary>${withdrawn.map(release => renderInstallerRelease(path, release)).join('')}</details>` : '');
+}
+async function runInstallerAction(message: string, action: (path: string) => Promise<string | void>) {
+  if (!installerPath || installerBusy) return;
+  const path = installerPath;
+  installerBusy = true;
+  const controls = installerDialog.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>('button, input, select');
+  controls.forEach(control => { control.disabled = true; });
+  $('#installer-error').hidden = true;
+  $('#installer-message').textContent = message;
+  try {
+    $('#installer-message').textContent = await action(path) ?? '';
+  } catch (error) {
+    installerError(error);
+    $('#installer-message').textContent = '';
+  } finally {
+    installerBusy = false;
+    controls.forEach(control => { control.disabled = false; });
+  }
+}
+async function refreshInstallerAfterSave(path: string, selected?: string) {
+  try { await loadInstallerReleases(path, selected); }
+  catch (error) { installerError(new Error(`저장했습니다. 버전 이력을 다시 읽으려면 새로고침을 누르세요. ${errorMessage(error)}`)); }
+}
+function openInstallerReleases(project: ProjectView) {
+  const root = `/api/projects/${project.id}`;
+  const path = `${root}/installer-releases`;
+  installerPath = path;
+  installerCreate.reset();
+  installerUpload.reset();
+  installerUpload.hidden = true;
+  $<HTMLDetailsElement>('#installer-create-panel').open = false;
+  $('#installer-history').replaceChildren();
+  $('#installer-title').textContent = `${project.name} 설치형 버전`;
+  $('#installer-commits-label').hidden = !project.repository;
+  $('#installer-commit-note').hidden = true;
+  installerCommits.innerHTML = '<option value="">직접 입력</option>';
+  installerDialog.showModal();
+  void runInstallerAction('버전 이력을 불러오는 중…', async current => { await loadInstallerReleases(current); });
+  if (!project.repository) return;
+  const firstOption = installerCommits.options[0];
+  void request<GitCommit[]>(`${root}/commits`).then(commits => {
+    if (!firstOption.isConnected) return;
+    commits.forEach((commit, index) => {
+      installerCommits.add(new Option(`${index === 0 ? '최신 · ' : ''}${commit.sha.slice(0, 12)} · ${commit.subject}`, commit.sha));
+    });
+  }).catch(() => {
+    if (!firstOption.isConnected || !installerDialog.open) return;
+    $('#installer-commit-note').textContent = '최근 커밋을 불러오지 못했습니다. 빌드에 사용한 전체 SHA를 직접 입력할 수 있습니다.';
+    $('#installer-commit-note').hidden = false;
+  });
+}
+function inferInstallerPlatform() {
+  const filename = installerFile.files?.[0]?.name.toLowerCase() ?? '';
+  installerOs.value = filename.endsWith('.pkg') ? 'macos' : /\.(exe|msi)$/.test(filename) ? 'windows' : '';
+  if (/[-_.](arm64|aarch64)(?=[-_.]|$)/.test(filename)) installerArch.value = 'arm64';
+  else if (/[-_.](x64|x86_64|amd64)(?=[-_.]|$)/.test(filename) || /^dama-\d+\.\d+\.\d+-windows-setup\.exe$/.test(filename)) installerArch.value = 'x64';
+  else installerArch.value = installerOs.value === 'macos' && /[-_.]universal(?=[-_.]|$)/.test(filename) ? 'universal' : '';
+}
+installerCommits.onchange = () => { if (installerCommits.value) installerSha.value = installerCommits.value; };
+installerSha.oninput = () => { installerCommits.value = installerSha.value; };
+installerFile.onchange = inferInstallerPlatform;
+installerDrop.ondragover = event => {
+  event.preventDefault();
+  if (!installerBusy) installerDrop.classList.add('drag-over');
+};
+installerDrop.ondragleave = () => installerDrop.classList.remove('drag-over');
+installerDrop.ondrop = event => {
+  event.preventDefault();
+  installerDrop.classList.remove('drag-over');
+  if (installerBusy || event.dataTransfer?.files.length !== 1) return;
+  installerFile.files = event.dataTransfer.files;
+  inferInstallerPlatform();
+};
+$('#close-installer').onclick = () => installerDialog.close();
+installerDialog.addEventListener('cancel', event => { if (installerBusy) event.preventDefault(); });
+installerDialog.addEventListener('close', () => { if (!installerDialog.open) installerPath = ''; });
+$('#installer-refresh').onclick = () => void runInstallerAction('버전 이력을 불러오는 중…', async path => { await loadInstallerReleases(path); });
+installerCreate.onsubmit = event => {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(installerCreate));
+  void runInstallerAction('버전을 등록하는 중…', async path => {
+    const release = await request<InstallerRelease>(path, 'POST', data);
+    installerCreate.reset();
+    $<HTMLDetailsElement>('#installer-create-panel').open = false;
+    await refreshInstallerAfterSave(path, release.id);
+    return `${release.version} 버전을 등록했습니다. 설치 파일을 추가하세요.`;
+  });
+};
+installerUpload.onsubmit = event => {
+  event.preventDefault();
+  const file = installerFile.files?.[0];
+  if (!file) return;
+  const release = installerDraft.value;
+  const params = new URLSearchParams({ os: installerOs.value, arch: installerArch.value, filename: file.name });
+  void runInstallerAction('설치 파일을 올리고 SHA-256을 계산하는 중…', async path => {
+    const asset = await request<InstallerAsset>(`${path}/${release}/assets?${params}`, 'POST', file);
+    installerUpload.reset();
+    await refreshInstallerAfterSave(path, release);
+    return `${asset.filename} 파일을 확인했습니다.`;
+  });
+};
+$('#installer-history').addEventListener('click', event => {
+  const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('[data-installer-action]') : null;
+  if (!button) return;
+  const { installerId, installerAction } = button.dataset;
+  const publishing = installerAction === 'publish';
+  if (!confirm(publishing ? '이 버전을 공개할까요? 공개 후에는 설치 파일을 변경할 수 없습니다.' : '이 버전을 철회할까요? 공개 다운로드가 중단됩니다.')) return;
+  void runInstallerAction(publishing ? '버전을 공개하는 중…' : '버전을 철회하는 중…', async path => {
+    const release = await request<InstallerRelease>(`${path}/${installerId}/${installerAction}`, 'POST');
+    await refreshInstallerAfterSave(path);
+    return `${release.version} 버전을 ${publishing ? '공개' : '철회'}했습니다.`;
+  });
+});
+
 const options = (items: readonly { id: string; name: string }[]): string => items.map(item => `<option value="${item.id}">${escape(item.name)}</option>`).join('');
 function gitFields(auth?: GitAuthSummary | null): string {
   return '<div class="git-fields">' +
@@ -872,6 +1040,11 @@ document.addEventListener('click', async event => {
     await changeShared(`/api/shared-environments/${button.dataset.stopShared}/stop`, { confirmed: true });
   }
   if (button.dataset.open && isEditorType(button.dataset.open)) openEditor(button.dataset.open, button.dataset.project ?? '');
+  if (button.dataset.projectInstallers) {
+    const project = state.projects.find(item => item.id === button.dataset.projectInstallers);
+    if (project) openInstallerReleases(project);
+    return;
+  }
   if (button.dataset.projectDeploy) {
     const project = state.projects.find(item => item.id === button.dataset.projectDeploy);
     if (project) openProjectDeployment(project);

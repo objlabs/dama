@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { chmodSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pipeline } from 'node:stream/promises';
 import { createStore } from './store.js';
 import { HttpError, projectInput, mcpInput, bindingInput, serviceInput, commitSha, deployEnvironment, sharedKind } from './validation.js';
 import { deploymentPlan } from './deployment-plan.js';
@@ -16,6 +17,7 @@ import { createForgejo, requireLocalForgejo } from './forgejo.js';
 import { createNginxAdmin } from './nginx-admin.js';
 import { loadProjectDeployment, projectDeploymentEnvironment } from './project-deployment.js';
 import { deploymentLogs } from './deployment-logs.js';
+import { installerAssetInput, maxInstallerBytes } from './installer-releases.js';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const assets: Record<string, readonly [string, string]> = {
@@ -37,6 +39,11 @@ async function readJson(req: IncomingMessage): Promise<JsonObject> {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
     return parsed as JsonObject;
   } catch { throw new HttpError(400, '올바른 JSON 객체를 입력하세요.'); }
+}
+async function projectCommitHistory(store: Store, projectId: string) {
+  const { id, repository, branch } = store.getProject(projectId);
+  if (!repository) throw new HttpError(400, '프로젝트에 Git 저장소를 먼저 등록하세요.');
+  return recentGitCommits(repository, branch, store.getGitAuth(id, repository), await requireLocalForgejo(store, repository));
 }
 export function createApp(store: Store, shared: ReturnType<typeof createSharedEnvironment> = createSharedEnvironment(store, dashboardSharedDirectory()), forgejo = createForgejo(store)) {
   const proxy = createNginxAdmin(store);
@@ -138,6 +145,49 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
         }
       }
       if (req.method === 'POST' && path === '/api/mcps') return json(201, store.createMcp(mcpInput(await readJson(req))));
+      const projectCommits = path.match(/^\/api\/projects\/([\w-]+)\/commits$/);
+      if (req.method === 'GET' && projectCommits) {
+        return json(200, await projectCommitHistory(store, projectCommits[1]));
+      }
+      const releases = path.match(/^\/api\/projects\/([\w-]+)\/installer-releases$/);
+      if (req.method === 'GET' && releases) return json(200, store.installers.list(releases[1]));
+      if (req.method === 'POST' && releases) {
+        const { version, commitSha } = await readJson(req);
+        return json(201, store.installers.create(releases[1], version, commitSha));
+      }
+      const releaseAction = path.match(/^\/api\/projects\/([\w-]+)\/installer-releases\/([\w-]+)\/(publish|withdraw)$/);
+      if (req.method === 'POST' && releaseAction) {
+        const action = releaseAction[3] === 'publish' ? 'publish' : 'withdraw';
+        return json(200, store.installers.changeStatus(releaseAction[1], releaseAction[2], action));
+      }
+      const installerAssets = path.match(/^\/api\/projects\/([\w-]+)\/installer-releases\/([\w-]+)\/assets(?:\/([\w-]+))?$/);
+      if (req.method === 'POST' && installerAssets && !installerAssets[3]) {
+        try {
+          if (req.headers['content-type'] !== 'application/octet-stream') throw new HttpError(415, '설치 파일을 바이너리로 전송하세요.');
+          if (Number(req.headers['content-length']) > maxInstallerBytes) throw new HttpError(413, '설치 파일은 2 GiB까지 등록할 수 있습니다.');
+          const input = installerAssetInput(route.searchParams);
+          const { asset, created } = await store.installers.upload(installerAssets[1], installerAssets[2], input,
+            req.iterator({ destroyOnReturn: false }));
+          return json(created ? 201 : 200, asset);
+        } catch (error) {
+          if (res.destroyed) return;
+          if (!req.complete) {
+            res.setHeader('Connection', 'close');
+            if (!req.destroyed) req.resume();
+          }
+          throw error;
+        }
+      }
+      if (req.method === 'GET' && installerAssets?.[3]) {
+        const { asset, stream } = await store.installers.download(installerAssets[1], installerAssets[2], installerAssets[3]);
+        const filename = encodeURIComponent(asset.filename).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16));
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream', 'Content-Length': asset.size,
+          'Content-Disposition': `attachment; filename*=UTF-8''${filename}`
+        });
+        await pipeline(stream, res);
+        return;
+      }
       const projectPlan = path.match(/^\/api\/projects\/([\w-]+)\/deployment-plan$/);
       if (projectPlan && req.method === 'GET') {
         const environment = projectDeploymentEnvironment(route.searchParams.get('environment'));
@@ -179,9 +229,7 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
       }
       const serviceCommits = path.match(/^\/api\/services\/([\w-]+)\/commits$/);
       if (req.method === 'GET' && serviceCommits) {
-        const { id, repository, branch } = store.getProject(store.getService(serviceCommits[1]).projectId);
-        if (!repository) throw new HttpError(400, '프로젝트에 Git 저장소를 먼저 등록하세요.');
-        return json(200, await recentGitCommits(repository, branch, store.getGitAuth(id, repository), await requireLocalForgejo(store, repository)));
+        return json(200, await projectCommitHistory(store, store.getService(serviceCommits[1]).projectId));
       }
       const serviceBuilds = path.match(/^\/api\/services\/([\w-]+)\/build-jobs$/);
       if (req.method === 'POST' && serviceBuilds) {
@@ -211,6 +259,10 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
       }
       throw new HttpError(404, '요청한 경로를 찾을 수 없습니다.');
     } catch (error) {
+      if (res.headersSent || res.destroyed) {
+        if (!res.destroyed) res.destroy();
+        return;
+      }
       if (!(error instanceof HttpError)) console.error(error);
       json(error instanceof HttpError ? error.status : 500, { error: error instanceof HttpError ? error.message : '서버 오류가 발생했습니다.' });
     }

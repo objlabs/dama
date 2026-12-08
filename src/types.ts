@@ -147,3 +147,21 @@ export interface DeploymentPlan {
   execution?: ComposeExecution;
   promotion?: { jobId: string; image: string };
 }
+export type InstallerAsset = {
+  id: string;
+  os: 'macos' | 'windows';
+  arch: 'arm64' | 'x64' | 'universal';
+  filename: string;
+  size: number;
+  sha256: string;
+  createdAt: string;
+};
+export type InstallerRelease = {
+  id: string;
+  version: string;
+  commitSha: string;
+  status: 'draft' | 'published' | 'withdrawn';
+  createdAt: string;
+  publishedAt: string | null;
+  assets: InstallerAsset[];
+};

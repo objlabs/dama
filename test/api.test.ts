@@ -1,12 +1,14 @@
 import type { TestContext } from 'node:test';
 import type { AddressInfo } from 'node:net';
-import type { ProjectInput, ProjectView, McpServer, ServiceInput, Service, Snapshot, DeploymentPlan, BuildJob, GitCommit, DeploymentLogs } from '../src/types.js';
+import type { ProjectInput, ProjectView, McpServer, ServiceInput, Service, Snapshot, DeploymentPlan, BuildJob, GitCommit, DeploymentLogs, InstallerAsset, InstallerRelease } from '../src/types.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { createStore } from '../src/store.js';
 import { createApp } from '../src/server.js';
@@ -29,6 +31,112 @@ async function setup(t: TestContext) {
 }
 const project: ProjectInput = { name: 'website', kind: 'app', repository: 'https://github.com/example/app', branch: 'main', domain: 'app.example.com' };
 const mcp = { name: 'logs', source: 'external', transport: 'streamable-http', endpoint: 'https://mcp.example.com/mcp', credentialRef: 'env:LOG_TOKEN' };
+
+test('installer releases preserve platform binaries and enforce publication, isolation and withdrawal', async t => {
+  const { store, api, base, database } = await setup(t);
+  const first = store.createProject(project);
+  const second = store.createProject({ ...project, name: 'other', domain: '' });
+  const root = `/api/projects/${first.id}/installer-releases`;
+  const other = `/api/projects/${second.id}/installer-releases`;
+  const info = { version: '1.2.3', commitSha: 'a'.repeat(40) };
+  assert.equal((await api(root, 'POST', { ...info, version: '01.2.3' })).status, 400);
+  assert.equal((await api(root, 'POST', { ...info, commitSha: 'abc' })).status, 400);
+  const created = await api<InstallerRelease>(root, 'POST', info);
+  assert.equal(created.status, 201);
+  assert.equal((await api(root, 'POST', info)).status, 409);
+  assert.equal((await api(other, 'POST', info)).status, 201);
+  const release = `${root}/${created.body.id}`;
+  assert.equal((await api(release + '/publish', 'POST')).status, 409);
+  assert.equal((await api(root.replace(first.id, second.id) + '/' + created.body.id + '/publish', 'POST')).status, 404);
+  const mac = Buffer.from([0x78, 0x61, 0x72, 0x21, 0, 1, 0xff]);
+  const windows = Buffer.from([0x4d, 0x5a, 0, 2, 0xfe]);
+  const upload = (os: string, arch: string, filename: string, body: Buffer, target = release) =>
+    fetch(`${base}${target}/assets?${new URLSearchParams({ os, arch, filename })}`,
+      { method: 'POST', body, headers: { 'Content-Type': 'application/octet-stream' }, signal: AbortSignal.timeout(5000) });
+  assert.equal((await upload('macos', 'arm64', 'bad.exe', mac)).status, 400);
+  assert.equal((await upload('macos', 'arm64', 'empty.pkg', Buffer.alloc(0))).status, 400);
+  const [macUpload, retry] = await Promise.all([
+    upload('macos', 'arm64', '설치-arm64.pkg', mac),
+    upload('macos', 'arm64', '설치-arm64.pkg', mac)
+  ]);
+  assert.deepEqual([macUpload.status, retry.status].sort(), [200, 201]);
+  const macAsset = await macUpload.json() as InstallerAsset;
+  assert.deepEqual(await retry.json(), macAsset);
+  assert.equal(macAsset.sha256, createHash('sha256').update(mac).digest('hex'));
+  assert.equal((await upload('macos', 'arm64', 'changed.pkg', windows)).status, 409);
+  const winUpload = await upload('windows', 'x64', 'Setup.exe', windows);
+  assert.equal(winUpload.status, 201);
+  const winAsset = await winUpload.json() as InstallerAsset;
+  const macPath = `${release}/assets/${macAsset.id}`;
+  const winPath = `${release}/assets/${winAsset.id}`;
+  assert.equal((await fetch(base + macPath)).status, 404);
+  assert.equal((await api(release + '/publish', 'POST')).status, 200);
+  assert.equal((await upload('macos', 'x64', 'intel.pkg', mac)).status, 409);
+  assert.equal((await fetch(base + winPath.replace(first.id, second.id))).status, 404);
+  assert.equal((await fetch(base + winPath, { headers: { Origin: 'https://other.example' } })).status, 403);
+  assert.equal((await api(`/api/projects/${first.id}`, 'DELETE')).status, 409);
+
+  const newer = await api<InstallerRelease>(root, 'POST', { ...info, version: '1.2.4' });
+  const newerPath = `${root}/${newer.body.id}`;
+  assert.equal((await upload('windows', 'x64', 'Setup.exe', mac, newerPath)).status, 201);
+  assert.equal((await api(newerPath + '/publish', 'POST')).status, 200);
+
+  const reopened = createStore(database);
+  try {
+    const stored = reopened.installers.list(first.id).find(item => item.id === created.body.id);
+    assert.deepEqual(stored?.assets.map(asset => ({ ...asset })), [macAsset, winAsset]);
+    const { stream } = await reopened.installers.download(first.id, created.body.id, macAsset.id);
+    assert.deepEqual(Buffer.concat(await stream.toArray()), mac);
+  } finally { reopened.close(); }
+  const download = await fetch(base + macPath);
+  assert.equal(download.headers.get('content-disposition'), "attachment; filename*=UTF-8''%EC%84%A4%EC%B9%98-arm64.pkg");
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), mac);
+  assert.deepEqual(Buffer.from(await (await fetch(base + winPath)).arrayBuffer()), windows);
+  assert.equal((await api(release + '/withdraw', 'POST')).status, 200);
+  assert.equal((await fetch(base + macPath)).status, 404);
+  assert.equal((await api(release + '/publish', 'POST')).status, 409);
+  const history = await api<InstallerRelease[]>(root);
+  assert.equal(history.body.find(item => item.id === created.body.id)?.status, 'withdrawn');
+});
+
+test('interrupted installer upload is cleaned up and the same platform can be retried', async t => {
+  const { store, base, dir } = await setup(t);
+  const owner = store.createProject(project);
+  const release = store.installers.create(owner.id, '1.0.0', 'b'.repeat(40));
+  const root = `/api/projects/${owner.id}/installer-releases/${release.id}`;
+  const url = base + root + '/assets?os=windows&arch=x64&filename=Setup.exe';
+  const headers = { 'Content-Type': 'application/octet-stream' };
+  const oversized = httpRequest(url, { method: 'POST', headers: { ...headers, 'Content-Length': 2 * 1024 ** 3 + 1 } });
+  const oversizedResponse = once(oversized, 'response');
+  oversized.end();
+  const [response] = await oversizedResponse;
+  assert.equal(response.statusCode, 413);
+  response.resume();
+
+  const pending = httpRequest(url, { method: 'POST', headers });
+  pending.on('error', () => {});
+  pending.write(Buffer.alloc(32_768, 42));
+  const directory = join(dir, 'installers');
+  async function waitForFiles(count: number) {
+    const deadline = Date.now() + 3000;
+    while (true) {
+      const files = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return [];
+      });
+      if (files.length === count) return files;
+      if (Date.now() >= deadline) assert.fail(`Expected ${count} installer files, found ${files.join(', ')}`);
+      await delay(20);
+    }
+  }
+  assert.match((await waitForFiles(1))[0], /\.upload$/);
+  const closed = once(pending, 'close');
+  pending.destroy();
+  await closed.catch(() => {});
+  await waitForFiles(0);
+  assert.deepEqual(store.installers.list(owner.id)[0].assets, []);
+  assert.equal((await fetch(url, { method: 'POST', headers, body: 'MZ binary' })).status, 201);
+});
 
 test('deployment logs open only the selected job and support startup, recent and unavailable containers', { skip: process.platform === 'win32' }, async t => {
   const { store, api, base, dir } = await setup(t);
@@ -229,6 +337,7 @@ esac
   const commits = await api<GitCommit[]>(`/api/services/${s.id}/commits`);
   assert.equal(commits.status, 200);
   assert.deepEqual(commits.body, [{ sha: latest, subject: 'Latest change' }, { sha: older, subject: 'Earlier change' }]);
+  assert.deepEqual(await api<GitCommit[]>(`/api/projects/${p.id}/commits`), commits);
   const job = await api<BuildJob>(`/api/services/${s.id}/build-jobs`, 'POST', { commitSha: commits.body[1].sha });
   assert.equal(job.status, 201);
   assert.equal(job.body.commitSha, older);
