@@ -387,7 +387,7 @@ export function createStore(path: string) {
         const id = randomUUID();
         db.prepare('INSERT INTO project_deployments(id,projectId,environment,commitSha,createdAt,stepCount) VALUES(?,?,?,?,?,?)')
           .run(id, projectId, environment, sha, new Date().toISOString(), services.length);
-        services.forEach(({ input, resources, execution }, index) => {
+        services.forEach(({ input, resources, useSavedMigration, execution }, index) => {
           const prior = matches[index];
           const existing = prior?.deployment;
           if (prior && execution?.projectIngress && !queryOne(
@@ -402,6 +402,7 @@ export function createStore(path: string) {
           const serveAtRoot = input.deployment.serveAtRoot ?? existing?.serveAtRoot;
           const configured = { ...input, deployment: { ...input.deployment, ...(serveAtRoot ? { serveAtRoot } : {}),
             databaseRef: refs.postgres ?? '',
+            migration: useSavedMigration && existing ? existing.migration : input.deployment.migration,
             storageRef: refs.minio, redisRef: refs.redis } };
           const service = prior ? replaceService(prior.id, configured) : insertService(projectId, configured);
           insertBuild(service.id, sha, undefined, id, execution);

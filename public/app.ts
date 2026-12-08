@@ -1170,6 +1170,7 @@ $<HTMLFormElement>('#editor-form').addEventListener('submit', async event => {
 });
 $('#close-plan').onclick = () => $<HTMLDialogElement>('#plan-dialog').close();
 const queueBuildForm = $<HTMLFormElement>('#queue-build-form');
+const deployCommit = $<HTMLSelectElement>('#deploy-commit');
 async function showDeploymentResources(plan: DeploymentPlan) {
   const list = $('#plan-resource-checks');
   const settings = plan.settings;
@@ -1218,16 +1219,15 @@ async function showDeploymentResources(plan: DeploymentPlan) {
 
 function configurePromotion(plan: DeploymentPlan) {
   const select = $<HTMLSelectElement>('[name=promoteJobId]');
-  const commits = $<HTMLSelectElement>('[name=commitSha]');
   const retry = $<HTMLButtonElement>('#reload-commits');
   const active = plan.settings?.environment === 'release' && plan.settings.portableImage;
   $('#promotion-label').hidden = !active;
   $('#commit-label').hidden = !!active;
   retry.hidden = !!active;
   retry.disabled = false;
-  commits.disabled = !!active;
-  commits.required = !active;
-  commits.replaceChildren();
+  deployCommit.disabled = !!active;
+  deployCommit.required = !active;
+  deployCommit.replaceChildren();
   select.disabled = !active;
   select.required = !!active;
   $<HTMLButtonElement>('#queue-build-submit').disabled = !active;
@@ -1247,7 +1247,6 @@ function configurePromotion(plan: DeploymentPlan) {
   return true;
 }
 async function loadDeploymentCommits(plan: DeploymentPlan) {
-  const commits = $<HTMLSelectElement>('[name=commitSha]');
   const submit = $<HTMLButtonElement>('#queue-build-submit');
   const retry = $<HTMLButtonElement>('#reload-commits');
   const note = $('#queue-build-note');
@@ -1256,18 +1255,18 @@ async function loadDeploymentCommits(plan: DeploymentPlan) {
   submit.disabled = true;
   retry.disabled = true;
   error.hidden = true;
-  commits.replaceChildren(new Option('커밋을 불러오는 중…', ''));
+  deployCommit.replaceChildren(new Option('커밋을 불러오는 중…', ''));
   note.textContent = `${plan.source.branch} 브랜치에서 배포할 코드 버전을 선택하세요.`;
   try {
     const items = await request<GitCommit[]>(`/api/services/${plan.serviceId}/commits`);
     if (!isCurrent()) return;
-    commits.replaceChildren(...items.map(({ sha, subject }, index) =>
+    deployCommit.replaceChildren(...items.map(({ sha, subject }, index) =>
       new Option(`${index === 0 ? '최신 · ' : ''}${subject || '제목 없음'} · ${sha.slice(0, 8)}`, sha)));
-    if (!items.length) commits.add(new Option('배포할 커밋이 없습니다', ''));
+    if (!items.length) deployCommit.add(new Option('배포할 커밋이 없습니다', ''));
     submit.disabled = !items.length;
   } catch (reason) {
     if (!isCurrent()) return;
-    commits.replaceChildren(new Option('커밋을 불러오지 못했습니다', ''));
+    deployCommit.replaceChildren(new Option('커밋을 불러오지 못했습니다', ''));
     error.textContent = errorMessage(reason);
     error.hidden = false;
   } finally {

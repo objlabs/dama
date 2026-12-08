@@ -112,7 +112,7 @@
     </section>
     <form id="queue-build-form" hidden>
       <label id="promotion-label" hidden>검사를 통과한 테스트 빌드 <select name="promoteJobId" aria-describedby="queue-build-note"></select></label>
-      <label id="commit-label">배포할 코드 버전 (커밋) <select name="commitSha" required aria-describedby="queue-build-note"></select></label>
+      <label id="commit-label">배포할 코드 버전 (커밋) <select id="deploy-commit" name="commitSha" required aria-describedby="queue-build-note"></select></label>
       <p class="field-note" id="queue-build-note"></p>
       <button type="button" class="text-button" id="reload-commits">코드 버전 다시 불러오기</button>
       <p class="form-error" id="queue-build-error" role="alert" hidden></p>

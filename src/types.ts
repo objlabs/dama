@@ -132,6 +132,7 @@ export interface ComposeExecution {
 export interface ProjectDeploymentService {
   input: ServiceInput;
   resources: SharedKind[];
+  useSavedMigration?: true;
   execution?: ComposeExecution;
 }
 export interface DeploymentPlan {

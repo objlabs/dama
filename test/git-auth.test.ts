@@ -388,4 +388,54 @@ switch (args[0]) {
     const nextPreview = await (await preview('release')).json() as ProjectDeploymentPreview;
     assert.equal(nextPreview.steps.find(step => step.name === 'dama-domain-web')?.address, `https://${domain.domain}/`);
   });
+
+  await t.test('Dockerfile project deployment preserves the saved database migration', async t => {
+    const branch = 'dockerfile-only';
+    await runGit(source, 'checkout', '--quiet', '-b', branch);
+    await runGit(source, 'rm', '--quiet', 'docker-compose.yml');
+    await writeFile(join(source, 'Dockerfile'), 'FROM scratch\n');
+    await runGit(source, 'add', 'Dockerfile');
+    const commit = async (subject: string) => {
+      await runGit(source, '-c', 'user.name=Dama Test', '-c', 'user.email=dama@example.test', 'commit', '--quiet', '-m', subject);
+      await runGit(source, 'push', '--quiet', join(root, 'team', 'project.git'), branch);
+      return (await runGit(source, 'rev-parse', 'HEAD')).stdout.trim();
+    };
+    const fallbackSha = await commit('Dockerfile deployment');
+
+    const store = createStore(join(root, 'dockerfile-deploy.sqlite'));
+    const app = createApp(store);
+    app.listen(0, '127.0.0.1');
+    await once(app, 'listening');
+    t.after(async () => { await new Promise<void>(done => app.close(() => done())); store.close(); });
+    const project = store.createProject({ name: 'Objet fixture', kind: 'app', repository: url, branch, domain: '' }, auth);
+    const api = `http://127.0.0.1:${(app.address() as AddressInfo).port}/api/projects/${project.id}/deployments`;
+    const queue = (commitSha: string) => fetch(api, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ environment: 'test', commitSha })
+    });
+    const migration = ['node', '--experimental-strip-types', 'scripts/migrate.mjs'];
+    const service = store.createService(project.id, {
+      name: 'web-test', kind: 'app', language: 'typescript', sourcePath: '.', dockerfile: 'Dockerfile',
+      buildContext: '.', containerPort: 8080, routeSegment: 'test', healthPath: '/health', watchPaths: [],
+      deployment: { environment: 'test', portClass: 'web', databaseRef: 'objet-test', migration, portableImage: false }
+    });
+
+    assert.equal((await queue(fallbackSha)).status, 201);
+    const fallback = store.claimBuild()!;
+    assert.equal(fallback.serviceId, service.id);
+    assert.equal(fallback.plan?.settings?.databaseRef, 'objet-test');
+    assert.deepEqual(fallback.plan?.settings?.migration, migration);
+    assert.deepEqual(store.getService(service.id).deployment?.migration, migration);
+    store.finishBuild(fallback.id, { error: 'fixture ends before runtime' });
+
+    await writeFile(join(source, 'dama.json'), JSON.stringify({ version: 1, services: [{
+      name: 'web', language: 'typescript', portClass: 'web', routes: { test: 'test', release: '' }
+    }] }));
+    await runGit(source, 'add', 'dama.json');
+    assert.equal((await queue(await commit('Explicit project configuration'))).status, 201);
+    const explicit = store.claimBuild()!;
+    assert.equal(explicit.plan?.settings?.databaseRef, 'objet-test');
+    assert.deepEqual(explicit.plan?.settings?.migration, []);
+    assert.deepEqual(store.getService(service.id).deployment?.migration, []);
+  });
 });

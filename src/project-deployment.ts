@@ -72,7 +72,7 @@ export async function loadProjectDeployment(store: Store, projectId: string, env
   let services: ProjectDeploymentService[];
   if ('compose' in source && source.compose !== undefined) services = composeDeployment(source.compose, environment);
   else if ('manifest' in source && source.manifest !== undefined) services = parseProjectDeployment(source.manifest)[environment];
-  else services = [{ resources: [], input: serviceInput({
+  else services = [{ resources: [], useSavedMigration: true, input: serviceInput({
     name: environment === 'release' ? 'web' : `web-${environment}`,
     routeSegment: environment === 'release' ? '' : environment, language: source.language,
     deployment: { environment, portClass: 'web', databaseRef: '' }
