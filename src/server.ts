@@ -18,6 +18,7 @@ import { createNginxAdmin } from './nginx-admin.js';
 import { loadProjectDeployment, projectDeploymentEnvironment } from './project-deployment.js';
 import { deploymentLogs } from './deployment-logs.js';
 import { installerAssetInput, maxInstallerBytes } from './installer-releases.js';
+import { installerDownloadPath } from './routing.js';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const assets: Record<string, readonly [string, string]> = {
@@ -54,11 +55,22 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    async function sendInstaller({ asset, stream }: Awaited<ReturnType<Store['installers']['download']>>) {
+      const filename = encodeURIComponent(asset.filename).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16));
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream', 'Content-Length': asset.size,
+        'Content-Disposition': `attachment; filename*=UTF-8''${filename}`
+      });
+      if (req.method === 'HEAD') { stream.destroy(); res.end(); }
+      else await pipeline(stream, res);
+    }
     try {
-      // Local development only. Host/Origin checks also block browser DNS rebinding and cross-site writes.
+      // Require a loopback Host for both local management and the restricted Nginx download upstream.
       const local = new URL(`http://${req.headers.host ?? ''}`);
       const port = String(req.socket.localPort);
       if (!['127.0.0.1', 'localhost', '[::1]'].includes(local.hostname) || (local.port || '80') !== port) throw new HttpError(403, '로컬 주소로 접속하세요.');
+      const sharedDownload = (req.method === 'GET' || req.method === 'HEAD') && installerDownloadPath.exec(req.url ?? '');
+      if (sharedDownload) return await sendInstaller(await store.installers.downloadShared(sharedDownload[1]));
       if (req.headers.origin && req.headers.origin !== local.origin) throw new HttpError(403, '다른 출처의 요청은 허용하지 않습니다.');
       if (req.headers['sec-fetch-site'] === 'cross-site') throw new HttpError(403, '다른 출처의 요청은 허용하지 않습니다.');
       const route = new URL(req.url ?? '/', local);
@@ -160,6 +172,13 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
         const action = releaseAction[3] === 'publish' ? 'publish' : 'withdraw';
         return json(200, store.installers.changeStatus(releaseAction[1], releaseAction[2], action));
       }
+      const releaseSharing = path.match(/^\/api\/projects\/([\w-]+)\/installer-releases\/([\w-]+)\/external-sharing$/);
+      if (req.method === 'PUT' && releaseSharing) {
+        const { enabled } = await readJson(req);
+        if (typeof enabled !== 'boolean') throw new HttpError(400, '외부 공유 여부를 선택하세요.');
+        if (enabled && !store.getDeploymentDomain()) throw new HttpError(409, '기본 배포 도메인을 먼저 설정하세요.');
+        return json(200, store.installers.setExternalSharing(releaseSharing[1], releaseSharing[2], enabled));
+      }
       const installerAssets = path.match(/^\/api\/projects\/([\w-]+)\/installer-releases\/([\w-]+)\/assets(?:\/([\w-]+))?$/);
       if (req.method === 'POST' && installerAssets && !installerAssets[3]) {
         try {
@@ -179,14 +198,7 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
         }
       }
       if (req.method === 'GET' && installerAssets?.[3]) {
-        const { asset, stream } = await store.installers.download(installerAssets[1], installerAssets[2], installerAssets[3]);
-        const filename = encodeURIComponent(asset.filename).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16));
-        res.writeHead(200, {
-          'Content-Type': 'application/octet-stream', 'Content-Length': asset.size,
-          'Content-Disposition': `attachment; filename*=UTF-8''${filename}`
-        });
-        await pipeline(stream, res);
-        return;
+        return await sendInstaller(await store.installers.download(installerAssets[1], installerAssets[2], installerAssets[3]));
       }
       const projectPlan = path.match(/^\/api\/projects\/([\w-]+)\/deployment-plan$/);
       if (projectPlan && req.method === 'GET') {

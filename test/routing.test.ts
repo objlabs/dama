@@ -33,6 +33,8 @@ test('HTTPS config keeps UUID paths, isolates prefixes and retains ACME endpoint
   assert.match(config, /fullchain\.pem/);
   assert.match(config, /proxy_set_header Upgrade \$http_upgrade;/);
   assert.match(config, /proxy_buffering off;/);
+  assert.ok(config.includes('proxy_pass http://127.0.0.1:3100/downloads/$1;'));
+  assert.ok(config.includes('limit_except GET { deny all; }'));
   assert.match(config, /return 308 https:\/\/apps\.example\.test\$request_uri;/);
 });
 

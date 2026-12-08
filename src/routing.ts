@@ -10,6 +10,19 @@ export function configuredDeploymentDomain(): string {
   return '';
 }
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const downloadPathPattern = '^/downloads/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$';
+export const installerDownloadPath = new RegExp(downloadPathPattern);
+
+export function installerDownloadsLocation(port: number): string {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Dama 다운로드 포트가 올바르지 않습니다.');
+  return `    location ~ "${downloadPathPattern}" {
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:${port}/downloads/$1;
+        proxy_set_header Host 127.0.0.1:${port};
+        proxy_cache off;
+        proxy_buffering off;
+    }`;
+}
 export function projectAddress(id: string, domain = ''): Address {
   if (!uuidPattern.test(id)) throw new HttpError(400, '프로젝트 UUID가 올바르지 않습니다.');
   const basePath = `/${id}`;
@@ -91,6 +104,7 @@ server {
     ssl_certificate_key ${key};
     ssl_protocols TLSv1.2 TLSv1.3;
 ${locations}
+${installerDownloadsLocation(3100)}
     location / {
         return 404;
     }

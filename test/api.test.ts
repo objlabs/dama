@@ -109,6 +109,63 @@ test('installer releases preserve platform binaries and enforce publication, iso
   assert.equal(history.body.find(item => item.id === created.body.id)?.status, 'withdrawn');
 });
 
+test('external installer downloads require opt-in, preserve local access, and stop on withdrawal', async t => {
+  const { store, api, base, database } = await setup(t);
+  const owner = store.createProject(project);
+  const other = store.createProject({ ...project, name: 'other', domain: '' });
+  const release = store.installers.create(owner.id, '1.0.0', 'b'.repeat(40));
+  const root = `/api/projects/${owner.id}/installer-releases/${release.id}`;
+  const sharing = root + '/external-sharing';
+  const setSharing = (enabled: unknown) => api<InstallerRelease>(sharing, 'PUT', { enabled });
+  const bytes = Buffer.from('installer bytes');
+  const upload = await fetch(base + root + '/assets?os=macos&arch=arm64&filename=Runtime.dmg', {
+    method: 'POST', body: bytes, headers: { 'Content-Type': 'application/octet-stream' }
+  });
+  assert.equal(upload.status, 201);
+  const asset = await upload.json() as InstallerAsset;
+  const download = base + '/downloads/' + asset.id;
+  const local = base + root + '/assets/' + asset.id;
+
+  assert.equal((await setSharing('true')).status, 400);
+  assert.equal((await setSharing(true)).status, 409);
+  assert.equal((await api('/api/settings/deployment-domain', 'PUT', { domain: 'downloads.example.test' })).status, 200);
+  assert.equal((await setSharing(true)).status, 409);
+  assert.equal((await fetch(download)).status, 404);
+  assert.equal((await api<InstallerRelease>(root + '/publish', 'POST')).body.externalSharing, false);
+  assert.equal((await fetch(download)).status, 404);
+  assert.equal((await fetch(local)).status, 200);
+  assert.equal((await api(sharing.replace(owner.id, other.id), 'PUT', { enabled: true })).status, 404);
+  const crossSite = { Origin: 'https://another.example', 'Sec-Fetch-Site': 'cross-site' };
+  assert.equal((await fetch(base + sharing, {
+    method: 'PUT', headers: { ...crossSite, 'Content-Type': 'application/json' }, body: '{"enabled":true}'
+  })).status, 403);
+
+  assert.equal((await setSharing(true)).body.externalSharing, true);
+  assert.equal((await setSharing(true)).status, 200);
+  const shared = await fetch(download, { headers: crossSite });
+  assert.equal(shared.status, 200);
+  assert.equal(shared.headers.get('cache-control'), 'no-store');
+  assert.equal(shared.headers.get('content-disposition'), "attachment; filename*=UTF-8''Runtime.dmg");
+  assert.deepEqual(Buffer.from(await shared.arrayBuffer()), bytes);
+  const head = await fetch(download, { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), String(bytes.length));
+  assert.equal(await head.text(), '');
+  assert.equal((await fetch(download, { method: 'POST' })).status, 404);
+  const reopened = createStore(database);
+  try { assert.equal(reopened.installers.list(owner.id)[0].externalSharing, true); }
+  finally { reopened.close(); }
+
+  assert.equal((await setSharing(false)).body.externalSharing, false);
+  assert.equal((await fetch(download)).status, 404);
+  assert.equal((await fetch(local)).status, 200);
+  assert.equal((await setSharing(true)).status, 200);
+  assert.equal((await api<InstallerRelease>(root + '/withdraw', 'POST')).body.externalSharing, false);
+  assert.equal((await fetch(download)).status, 404);
+  assert.equal((await fetch(local)).status, 404);
+  assert.equal((await setSharing(true)).status, 409);
+});
+
 test('interrupted installer upload is cleaned up and the same platform can be retried', async t => {
   const { store, base, dir } = await setup(t);
   const owner = store.createProject(project);

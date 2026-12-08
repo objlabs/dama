@@ -8,9 +8,9 @@ import type { InstallerAsset, InstallerRelease } from './types.js';
 import { commitSha, fail, HttpError } from './validation.js';
 
 export const maxInstallerBytes = 2 * 1024 ** 3;
-type ReleaseRow = Omit<InstallerRelease, 'assets'>;
+type ReleaseRow = Omit<InstallerRelease, 'assets' | 'externalSharing'> & { externalSharing: number };
 type AssetInput = Pick<InstallerAsset, 'os' | 'arch' | 'filename'>;
-const releaseColumns = 'id, version, commitSha, status, createdAt, publishedAt';
+const releaseColumns = 'id, version, commitSha, status, createdAt, publishedAt, externalSharing';
 const assetColumns = 'id, os, arch, filename, size, sha256, createdAt';
 
 export function installerAssetInput(params: URLSearchParams): AssetInput {
@@ -37,9 +37,23 @@ export function installerReleases(db: DatabaseSync, directory: string | undefine
     return db.prepare(`SELECT ${assetColumns} FROM installer_assets WHERE releaseId=? ORDER BY os, arch`)
       .all(releaseId) as InstallerAsset[];
   }
+  function withAssets(row: ReleaseRow): InstallerRelease {
+    return { ...row, externalSharing: row.externalSharing === 1, assets: assets(row.id) };
+  }
   function storage() {
     if (!directory) throw new HttpError(503, '설치 파일을 등록하려면 디스크에 저장된 Dama 데이터베이스가 필요합니다.');
     return directory;
+  }
+  async function openAsset(asset: InstallerAsset | undefined) {
+    if (!asset) throw new HttpError(404, '공개된 설치 파일을 찾을 수 없습니다.');
+    const file = await open(join(storage(), asset.id), 'r');
+    try {
+      if ((await file.stat()).size !== asset.size) throw new Error('Stored installer size does not match the release record.');
+      return { asset, stream: file.createReadStream() };
+    } catch (error) {
+      await file.close();
+      throw error;
+    }
   }
 
   return {
@@ -47,7 +61,7 @@ export function installerReleases(db: DatabaseSync, directory: string | undefine
       requireProject(projectId);
       const rows = db.prepare(`SELECT ${releaseColumns} FROM installer_releases WHERE projectId=? ORDER BY createdAt DESC, id DESC`)
         .all(projectId) as ReleaseRow[];
-      return rows.map(row => ({ ...row, assets: assets(row.id) }));
+      return rows.map(withAssets);
     },
     create(projectId: string, version: unknown, sha: unknown): InstallerRelease {
       requireProject(projectId);
@@ -56,7 +70,7 @@ export function installerReleases(db: DatabaseSync, directory: string | undefine
       }
       const release: InstallerRelease = {
         id: randomUUID(), version, commitSha: commitSha(sha), status: 'draft',
-        createdAt: new Date().toISOString(), publishedAt: null, assets: []
+        createdAt: new Date().toISOString(), publishedAt: null, externalSharing: false, assets: []
       };
       const result = db.prepare(`
         INSERT INTO installer_releases(id, projectId, version, commitSha, status, createdAt) VALUES (?,?,?,?,?,?)
@@ -73,13 +87,22 @@ export function installerReleases(db: DatabaseSync, directory: string | undefine
             WHERE projectId=? AND id=? AND status='draft'
               AND EXISTS (SELECT 1 FROM installer_assets WHERE releaseId=installer_releases.id)
           `).run(new Date().toISOString(), projectId, releaseId)
-        : db.prepare(`UPDATE installer_releases SET status='withdrawn' WHERE projectId=? AND id=? AND status='published'`)
+        : db.prepare(`UPDATE installer_releases SET status='withdrawn', externalSharing=0 WHERE projectId=? AND id=? AND status='published'`)
           .run(projectId, releaseId);
       const release = getRelease(projectId, releaseId);
       if (!result.changes) throw new HttpError(409, publishing
         ? '설치 파일이 등록된 작성 중 버전만 공개할 수 있습니다.'
         : '공개된 버전만 철회할 수 있습니다.');
-      return { ...release, assets: assets(releaseId) };
+      return withAssets(release);
+    },
+    setExternalSharing(projectId: string, releaseId: string, enabled: boolean): InstallerRelease {
+      const result = db.prepare(`
+        UPDATE installer_releases SET externalSharing=?
+        WHERE projectId=? AND id=? AND status='published'
+      `).run(Number(enabled), projectId, releaseId);
+      const release = getRelease(projectId, releaseId);
+      if (!result.changes) throw new HttpError(409, '공개된 버전만 외부 공유를 설정할 수 있습니다.');
+      return withAssets(release);
     },
     async upload(projectId: string, releaseId: string, input: AssetInput, source: AsyncIterable<Buffer>) {
       if (getRelease(projectId, releaseId).status !== 'draft') throw new HttpError(409, '작성 중 버전에만 파일을 등록할 수 있습니다.');
@@ -134,15 +157,14 @@ export function installerReleases(db: DatabaseSync, directory: string | undefine
       const asset = release.status === 'published'
         ? db.prepare(`SELECT ${assetColumns} FROM installer_assets WHERE releaseId=? AND id=?`).get(releaseId, assetId) as InstallerAsset | undefined
         : undefined;
-      if (!asset) throw new HttpError(404, '공개된 설치 파일을 찾을 수 없습니다.');
-      const file = await open(join(storage(), asset.id), 'r');
-      try {
-        if ((await file.stat()).size !== asset.size) throw new Error('Stored installer size does not match the release record.');
-        return { asset, stream: file.createReadStream() };
-      } catch (error) {
-        await file.close();
-        throw error;
-      }
+      return openAsset(asset);
+    },
+    downloadShared(assetId: string) {
+      const asset = db.prepare(`
+        SELECT ${assetColumns} FROM installer_assets
+        WHERE id=? AND releaseId IN (SELECT id FROM installer_releases WHERE status='published' AND externalSharing=1)
+      `).get(assetId) as InstallerAsset | undefined;
+      return openAsset(asset);
     }
   };
 }

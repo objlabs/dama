@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { deploymentPlan } from './deployment-plan.js';
-import { nginxLocations, serviceAddress } from './routing.js';
+import { installerDownloadsLocation, nginxLocations, serviceAddress } from './routing.js';
 import { nginxUpstreamBinding, rootSiteRelease } from './nginx-sites.js';
 import type { Store } from './store.js';
 import type { ClaimedBuild, DeploymentPlan, Release, BuildEvidence } from './types.js';
@@ -20,7 +20,7 @@ import { BuildConfigurationError, generatedDockerfile } from './generated-docker
 
 const exec = promisify(execFile);
 const includeHeader = '# Managed by Dama deployment worker\n';
-export interface WorkerConfig { include: string; upstreams?: string; nginxConfig: string; probeOrigin: string }
+export interface WorkerConfig { include: string; upstreams?: string; nginxConfig: string; probeOrigin: string; dashboardPort?: number }
 type ActiveRelease = ReturnType<Store['activeReleases']>[number];
 
 async function command(file: string, args: string[], cwd?: string, timeout = 30_000, env?: Record<string, string>): Promise<string> {
@@ -176,8 +176,9 @@ async function discoverAppRoute(origin: string, plan: DeploymentPlan, container:
   throw new DeploymentRuntimeError(`${summary} ${details}`.trim());
 }
 
-function includeText(releases: Release[]): string {
-  return includeHeader + nginxLocations(releases) + (releases.length ? '\n' : '');
+function includeText(releases: Release[], dashboardPort?: number): string {
+  const downloads = dashboardPort === undefined ? '' : installerDownloadsLocation(dashboardPort) + '\n';
+  return includeHeader + downloads + nginxLocations(releases) + (releases.length ? '\n' : '');
 }
 
 function upstreamsText(releases: ActiveRelease[]): string {
@@ -204,7 +205,7 @@ async function writeInclude(path: string, content: string): Promise<void> {
 }
 
 function routeFiles(config: WorkerConfig, releases: ActiveRelease[]) {
-  const files = [{ path: config.include, content: includeText(releases) }];
+  const files = [{ path: config.include, content: includeText(releases, config.dashboardPort) }];
   if (config.upstreams) files.push({ path: config.upstreams, content: upstreamsText(releases) });
   return files;
 }
@@ -250,7 +251,8 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     const routes = store.activeReleases();
     before = await Promise.all(routeFiles(config, routes).map(async ({ path, content }) => {
       const current = await readInclude(path);
-      if (current !== content && !(content === includeHeader && current === '')) {
+      const legacy = config.dashboardPort !== undefined && path === config.include ? includeText(routes) : content;
+      if (current !== content && current !== legacy && !(legacy === includeHeader && current === '')) {
         throw new Error('Dama include가 데이터베이스의 활성 배포와 일치하지 않습니다.');
       }
       return { path, content: current };
@@ -503,8 +505,7 @@ export async function recoverDeployment(store: Store, config: WorkerConfig): Pro
   const candidate = store.runningCandidate(id);
   const group = store.projectDeploymentForBuild(id);
   const staged = group ? store.stagedProjectReleases(group) : [];
-  await restoreRouteFiles(config, previous);
-  await nginx(config, true);
+  if (!await restoreRouteFiles(config, previous)) await nginx(config, true);
   await Promise.all(previous.map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
   await Promise.all([...staged, ...(candidate ? [candidate] : [])].filter(item => !previous.some(route => route.healthPath === item.healthPath))
     .map(item => waitForHttp(config.probeOrigin, item.healthPath, 10_000, item.deploymentId, true)));
@@ -537,10 +538,22 @@ async function restoreRouteFiles(config: WorkerConfig, releases: ActiveRelease[]
   for (const { path, content } of routeFiles(config, releases)) {
     const current = await readInclude(path);
     if (current !== '' && !current.startsWith(includeHeader)) throw new Error('Dama가 관리하는 include 파일이 아닙니다.');
-    if (current !== content && (current !== '' || content !== includeHeader)) changes.push({ path, content });
+    if (current !== content && (current !== '' || content !== includeHeader)) changes.push({ path, content, current });
   }
-  for (const { path, content } of changes) await writeInclude(path, content);
-  return changes.length > 0;
+  if (!changes.length) return false;
+  try {
+    for (const { path, content } of changes) await writeInclude(path, content);
+    await nginx(config, true);
+  } catch (error) {
+    try {
+      for (const { path, current } of changes) await writeInclude(path, current);
+      await nginx(config, true);
+    } catch (cause) {
+      throw new Error('Nginx 복원을 확인하지 못했습니다.', { cause: new AggregateError([error, cause]) });
+    }
+    throw error;
+  }
+  return true;
 }
 
 // Called at startup by the single worker service, after Docker and Nginx are reachable.
@@ -551,7 +564,7 @@ export async function restoreAtStartup(store: Store, config: WorkerConfig): Prom
   const changed = await restoreRouteFiles(config, refreshed);
   if (!refreshed.length && !interrupted && !changed) return;
   // A prior process may have updated the file without completing the reload.
-  await nginx(config, true);
+  if (!changed) await nginx(config, true);
   await Promise.all(refreshed.map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
   if (interrupted) {
     const candidate = store.runningCandidate(interrupted);

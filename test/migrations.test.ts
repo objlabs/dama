@@ -45,7 +45,7 @@ test('v2 migration keeps existing services when adding the build queue', async (
     const service = previous.createService(project.id, { name: 'api', kind: 'app', language: 'python', sourcePath: '.', dockerfile: 'Dockerfile', buildContext: '.', containerPort: 8000, routeSegment: '', healthPath: '/health', watchPaths: ['apps/**'] });
     previous.close();
     const db = new DatabaseSync(path);
-    db.exec('DROP TABLE build_jobs; PRAGMA user_version=2;');
+    db.exec('DROP TABLE build_jobs; ALTER TABLE installer_releases DROP COLUMN externalSharing; PRAGMA user_version=2;');
     db.close();
 
     const upgraded = createStore(path);
@@ -54,6 +54,24 @@ test('v2 migration keeps existing services when adding the build queue', async (
       assert.deepEqual(upgraded.snapshot().buildJobs, []);
     } finally { upgraded.close(); }
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('v14 published installers remain local after upgrading', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dama-migration-v14-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'v14.sqlite');
+  const baseline = createStore(path);
+  const project = baseline.createProject({ name: 'legacy', kind: 'app', repository: '', branch: 'main', domain: '' });
+  const release = baseline.installers.create(project.id, '1.0.0', 'a'.repeat(40));
+  baseline.close();
+  const legacy = new DatabaseSync(path);
+  legacy.exec(`ALTER TABLE installer_releases DROP COLUMN externalSharing;
+    UPDATE installer_releases SET status='published'; PRAGMA user_version=14;`);
+  legacy.close();
+
+  const upgraded = createStore(path);
+  t.after(() => upgraded.close());
+  assert.deepEqual(upgraded.installers.list(project.id), [{ ...release, status: 'published', externalSharing: false }]);
 });
 
 test('future schema is rejected without resetting its version', async () => {
@@ -88,6 +106,7 @@ test('v3 jobs survive upgrade and only one worker can claim a deployment', async
       );
       INSERT INTO build_jobs SELECT id,serviceId,commitSha,source,build,createdAt FROM snapshot;
       DROP TABLE snapshot;
+      ALTER TABLE installer_releases DROP COLUMN externalSharing;
       PRAGMA user_version=3;
     `);
     legacy.close();

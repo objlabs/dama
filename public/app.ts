@@ -625,7 +625,10 @@ function renderInstallerAsset(base: string, release: InstallerRelease, asset: In
   const filename = escape(asset.filename);
   const file = release.status === 'published'
     ? `<a href="${base}/${release.id}/assets/${asset.id}" download>${filename}</a>` : filename;
+  const domain = state.deploymentDomain.domain;
+  const publicUrl = release.externalSharing && domain ? escape(`https://${domain}/downloads/${asset.id}`) : '';
   return `<li><strong>${file}</strong><div class="field-note">${installerPlatforms[asset.os]} · ${escape(asset.arch)} · ${asset.size.toLocaleString()} 바이트 · 등록 ${escape(new Date(asset.createdAt).toLocaleString())}</div>
+    ${publicUrl ? `<div class="git-actions"><a href="${publicUrl}">공개 링크</a><button type="button" class="text-button" data-copy-installer-link="${publicUrl}" aria-label="${filename} 공개 링크 복사">공개 링크 복사</button></div>` : ''}
     <div class="field-note">서명 미검증${asset.os === 'macos' ? ' · 공증 미검증' : ''}</div>
     <code>SHA-256 ${escape(asset.sha256)}</code></li>`;
 }
@@ -634,8 +637,13 @@ function renderInstallerRelease(base: string, release: InstallerRelease) {
   const withdraw = release.status === 'published';
   const action = publish || withdraw
     ? `<button type="button" class="button secondary small" data-installer-id="${release.id}" data-installer-action="${publish ? 'publish' : 'withdraw'}">${publish ? '공개' : '철회'}</button>` : '';
+  const canShare = state.deploymentDomain.domain || release.externalSharing;
+  const share = withdraw && canShare
+    ? `<button type="button" class="button secondary small" data-installer-id="${release.id}" data-installer-action="${release.externalSharing ? 'disable-sharing' : 'enable-sharing'}">${release.externalSharing ? '외부 공유 끄기' : '외부 공유 켜기'}</button>`
+    : '';
   return `<article class="deployment-guide installer-release">
-    <div class="installer-release-header"><h4>${escape(release.version)} <span class="badge neutral">${installerStatuses[release.status]}</span></h4>${action}</div>
+    <div class="installer-release-header"><h4>${escape(release.version)} <span class="badge neutral">${installerStatuses[release.status]}</span></h4>${action || share ? `<div class="git-actions">${share}${action}</div>` : ''}</div>
+    ${withdraw && !canShare ? `<p class="field-note">외부 공유를 사용하려면 기본 배포 도메인을 설정하세요.</p>` : ''}
     <p class="field-note">빌드 커밋 <code>${escape(release.commitSha)}</code></p>
     <p class="field-note">등록 ${escape(new Date(release.createdAt).toLocaleString())}${release.publishedAt ? ' · 공개 ' + escape(new Date(release.publishedAt).toLocaleString()) : ''}</p>
     ${release.assets.length ? `<ul class="installer-assets">${release.assets.map(asset => renderInstallerAsset(base, release, asset)).join('')}</ul>`
@@ -755,9 +763,28 @@ installerUpload.onsubmit = event => {
   });
 };
 $('#installer-history').addEventListener('click', event => {
-  const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('[data-installer-action]') : null;
+  const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('[data-installer-action], [data-copy-installer-link]') : null;
   if (!button) return;
-  const { installerId, installerAction } = button.dataset;
+  const { installerId, installerAction, copyInstallerLink } = button.dataset;
+  if (copyInstallerLink) {
+    void runInstallerAction('링크를 복사하는 중…', async () => {
+      try { await navigator.clipboard.writeText(copyInstallerLink); }
+      catch { throw new Error('링크를 복사할 수 없습니다. 공개 링크의 주소를 직접 복사하세요.'); }
+      return '공개 링크를 복사했습니다.';
+    });
+    return;
+  }
+  if (installerAction === 'enable-sharing' || installerAction === 'disable-sharing') {
+    const enabled = installerAction === 'enable-sharing';
+    if (enabled && !confirm('이 버전의 설치 파일을 외부에 공유할까요? 링크를 가진 누구나 다운로드할 수 있습니다.')) return;
+    void runInstallerAction('외부 공유 설정을 저장하는 중…', async path => {
+      await request<InstallerRelease>(`${path}/${installerId}/external-sharing`, 'PUT', { enabled });
+      await refreshInstallerAfterSave(path);
+      return enabled ? '외부 공유를 켰습니다.' : '외부 공유를 껐습니다.';
+    });
+    return;
+  }
+  if (installerAction !== 'publish' && installerAction !== 'withdraw') return;
   const publishing = installerAction === 'publish';
   if (!confirm(publishing ? '이 버전을 공개할까요? 공개 후에는 설치 파일을 변경할 수 없습니다.' : '이 버전을 철회할까요? 공개 다운로드가 중단됩니다.')) return;
   void runInstallerAction(publishing ? '버전을 공개하는 중…' : '버전을 철회하는 중…', async path => {

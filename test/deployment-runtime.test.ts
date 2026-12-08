@@ -96,8 +96,11 @@ test('startup restores project ingress when reinstall retained the older environ
   await writeFile(join(root, 'nginx'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
   process.env.PATH = root + ':' + originalPath;
   t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 200, headers: { 'X-Dama-Deployment': job.id } }));
-  await restoreAtStartup(store, { include, upstreams: nginxUpstreamsPath(include), nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'https://apps.example.test' });
+  await restoreAtStartup(store, { include, upstreams: nginxUpstreamsPath(include), nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'https://apps.example.test', dashboardPort: 3100 });
   assert.match(await readFile(upstreams, 'utf8'), new RegExp(`project:${p.id} 127\\.0\\.0\\.1:4091;`));
+  const updatedRoutes = await readFile(include, 'utf8');
+  assert.ok(updatedRoutes.includes('proxy_pass http://127.0.0.1:3100/downloads/$1;'));
+  assert.ok(updatedRoutes.includes(nginxLocations([release])));
   assert.equal(store.activeReleases()[0].deploymentId, job.id);
 });
 

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-export const schemaVersion = 14;
+export const schemaVersion = 15;
 
 export function migrateDatabase(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE');
@@ -161,6 +161,10 @@ export function migrateDatabase(db: DatabaseSync): void {
         UNIQUE(releaseId, os, arch),
         CHECK(os = 'macos' OR arch != 'universal')
       );
+    `);
+    if (version < 15) db.exec(`
+      ALTER TABLE installer_releases ADD COLUMN externalSharing INTEGER NOT NULL DEFAULT 0
+        CHECK(externalSharing IN (0,1) AND (externalSharing = 0 OR status = 'published'));
     `);
     db.exec(`PRAGMA user_version = ${schemaVersion}`);
     db.exec('COMMIT');

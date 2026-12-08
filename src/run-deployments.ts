@@ -20,7 +20,8 @@ async function main(): Promise<void> {
     throw new Error('검증 주소는 HTTPS origin 또는 로컬 127.0.0.1 HTTP origin이어야 합니다.');
   }
   const config = { include: resolve(DAMA_NGINX_INCLUDE), upstreams: nginxUpstreamsPath(DAMA_NGINX_INCLUDE, DAMA_NGINX_UPSTREAMS),
-    nginxConfig: resolve(DAMA_NGINX_CONFIG), probeOrigin: probe.origin };
+    nginxConfig: resolve(DAMA_NGINX_CONFIG), probeOrigin: probe.origin,
+    dashboardPort: probe.protocol === 'https:' ? Number(process.env.PORT ?? 3100) : undefined };
   const store = createStore(resolve(process.env.DAMA_DB ?? 'data/dama.sqlite'));
   let stopping = false;
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { stopping = true; });

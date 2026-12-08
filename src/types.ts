@@ -163,5 +163,6 @@ export type InstallerRelease = {
   status: 'draft' | 'published' | 'withdrawn';
   createdAt: string;
   publishedAt: string | null;
+  externalSharing: boolean;
   assets: InstallerAsset[];
 };
