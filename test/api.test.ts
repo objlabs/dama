@@ -54,6 +54,7 @@ test('installer releases preserve platform binaries and enforce publication, iso
     fetch(`${base}${target}/assets?${new URLSearchParams({ os, arch, filename })}`,
       { method: 'POST', body, headers: { 'Content-Type': 'application/octet-stream' }, signal: AbortSignal.timeout(5000) });
   assert.equal((await upload('macos', 'arm64', 'bad.exe', mac)).status, 400);
+  assert.equal((await upload('windows', 'x64', 'Runtime.DMG', mac)).status, 400);
   assert.equal((await upload('macos', 'arm64', 'empty.pkg', Buffer.alloc(0))).status, 400);
   const [macUpload, retry] = await Promise.all([
     upload('macos', 'arm64', '설치-arm64.pkg', mac),
@@ -78,8 +79,17 @@ test('installer releases preserve platform binaries and enforce publication, iso
 
   const newer = await api<InstallerRelease>(root, 'POST', { ...info, version: '1.2.4' });
   const newerPath = `${root}/${newer.body.id}`;
+  const diskImage = Buffer.from('macOS disk image');
+  const dmgUpload = await upload('macos', 'arm64', 'Runtime-aarch64.DMG', diskImage, newerPath);
+  assert.equal(dmgUpload.status, 201);
+  const dmg = await dmgUpload.json() as InstallerAsset;
+  assert.equal(dmg.sha256, createHash('sha256').update(diskImage).digest('hex'));
   assert.equal((await upload('windows', 'x64', 'Setup.exe', mac, newerPath)).status, 201);
   assert.equal((await api(newerPath + '/publish', 'POST')).status, 200);
+  const dmgDownload = await fetch(`${base}${newerPath}/assets/${dmg.id}`);
+  assert.equal(dmgDownload.status, 200);
+  assert.equal(dmgDownload.headers.get('content-disposition'), "attachment; filename*=UTF-8''Runtime-aarch64.DMG");
+  assert.deepEqual(Buffer.from(await dmgDownload.arrayBuffer()), diskImage);
 
   const reopened = createStore(database);
   try {

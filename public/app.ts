@@ -706,7 +706,7 @@ function openInstallerReleases(project: ProjectView) {
 }
 function inferInstallerPlatform() {
   const filename = installerFile.files?.[0]?.name.toLowerCase() ?? '';
-  installerOs.value = filename.endsWith('.pkg') ? 'macos' : /\.(exe|msi)$/.test(filename) ? 'windows' : '';
+  installerOs.value = /\.(dmg|pkg)$/.test(filename) ? 'macos' : /\.(exe|msi)$/.test(filename) ? 'windows' : '';
   if (/[-_.](arm64|aarch64)(?=[-_.]|$)/.test(filename)) installerArch.value = 'arm64';
   else if (/[-_.](x64|x86_64|amd64)(?=[-_.]|$)/.test(filename) || /^dama-\d+\.\d+\.\d+-windows-setup\.exe$/.test(filename)) installerArch.value = 'x64';
   else installerArch.value = installerOs.value === 'macos' && /[-_.]universal(?=[-_.]|$)/.test(filename) ? 'universal' : '';

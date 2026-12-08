@@ -19,9 +19,9 @@ export function installerAssetInput(params: URLSearchParams): AssetInput {
   const filename = params.get('filename');
   if (os !== 'macos' && os !== 'windows') fail('macOS 또는 Windows를 선택하세요.');
   if (arch !== 'x64' && arch !== 'arm64' && !(arch === 'universal' && os === 'macos')) fail('운영체제에 맞는 아키텍처를 선택하세요.');
-  const extension = os === 'macos' ? /\.pkg$/i : /\.(exe|msi)$/i;
+  const extension = os === 'macos' ? /\.(dmg|pkg)$/i : /\.(exe|msi)$/i;
   if (!filename || filename.length > 200 || /[\\/\x00-\x1f\x7f]/.test(filename) || !extension.test(filename)) {
-    fail(os === 'macos' ? 'macOS .pkg 파일을 선택하세요.' : 'Windows .exe 또는 .msi 파일을 선택하세요.');
+    fail(os === 'macos' ? 'macOS .dmg 또는 .pkg 파일을 선택하세요.' : 'Windows .exe 또는 .msi 파일을 선택하세요.');
   }
   return { os, arch, filename };
 }
