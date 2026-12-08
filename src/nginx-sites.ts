@@ -1,10 +1,19 @@
 import type { NginxSite } from './types.js';
 import { isIP } from 'node:net';
+import { existsSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { serviceAddress } from './routing.js';
 import { fail, HttpError } from './validation.js';
 import type { Store } from './store.js';
 
 const hostname = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+export const nginxUpstreamsFile = '/etc/nginx/dama/service-upstreams.conf';
+
+export function nginxUpstreamsPath(include: string, configured?: string): string | undefined {
+  if (configured) return resolve(configured);
+  const companion = resolve(dirname(include), basename(nginxUpstreamsFile));
+  return existsSync(companion) ? companion : undefined;
+}
 
 export function nginxDomain(value: unknown): string {
   if (typeof value !== 'string') return fail('도메인을 입력하세요.');
@@ -13,17 +22,40 @@ export function nginxDomain(value: unknown): string {
   return fail('도메인 또는 localhost를 입력하세요.');
 }
 
+export function rootSiteRelease(releases: ReturnType<Store['activeReleases']>, target: string) {
+  return releases.find(release => release.stripPrefix &&
+    (`service:${release.serviceId}` === target || release.projectIngress && `project:${release.projectId}` === target));
+}
+
+export function nginxUpstreamBinding(target: string, port: number): string {
+  const key = target.replace(/^service:/, '');
+  return `    ${key} 127.0.0.1:${port};`;
+}
+
 export function nginxSitesConfig(sites: NginxSite[], store: Store, local: boolean): string {
   const deploymentHost = store.getDeploymentDomain();
+  const roots = sites.filter(site => site.root);
+  const rootMap = roots.length ? `map $host $dama_service_id {
+    default "";
+${roots.map(site => `    ${site.domain} ${site.target.replace(/^service:/, '')};`).join('\n')}
+}
+map $dama_service_id $dama_service_upstream {
+    default "";
+    include ${nginxUpstreamsFile};
+}
+
+` : '';
   const blocks = sites.map(site => {
     const { domain, tls } = site;
     const address = local ? 'host.docker.internal' : '127.0.0.1';
-    const release = site.target.startsWith('service:') ? store.activeReleases().find(item => `service:${item.serviceId}` === site.target) : undefined;
-    if (site.target.startsWith('service:') && !release) throw new HttpError(409, '연결된 서비스의 활성 배포를 찾을 수 없습니다.');
+    const legacyService = !site.root && site.target.startsWith('service:');
+    const release = legacyService ? store.activeReleases().find(item => `service:${item.serviceId}` === site.target) : undefined;
+    if (legacyService && !release) throw new HttpError(409, '연결된 서비스의 활성 배포를 찾을 수 없습니다.');
     const releasePath = release ? serviceAddress(release.projectId, release.routeSegment).basePath : '';
     if (releasePath && !deploymentHost) throw new HttpError(409, '운영 서버의 기본 배포 도메인을 지정하세요.');
-    const upstream = releasePath ? `https://127.0.0.1` : `http://${address}:${site.port}`;
-    const target = releasePath ? `    location = / { return 308 ${releasePath}/; }
+    const upstream = site.root ? 'http://$dama_service_upstream' : releasePath ? 'https://127.0.0.1' : `http://${address}:${site.port}`;
+    const target = site.root ? `    location / {
+        if ($dama_service_upstream = "") { return 503; }` : releasePath ? `    location = / { return 308 ${releasePath}/; }
     location = ${releasePath} { return 308 ${releasePath}/$is_args$args; }
     location / { return 404; }
     location ^~ ${releasePath}/ {` : '    location / {';
@@ -69,7 +101,7 @@ ${route}
 }`;
   });
   const base = local ? 'server { listen 80 default_server; server_name _; return 404; }\n' : '# Dama managed sites\n';
-  return blocks.length ? base + "map $http_upgrade $dama_site_upgrade { default upgrade; '' close; }\n\n" + blocks.join('\n\n') + '\n' : base;
+  return blocks.length ? base + rootMap + "map $http_upgrade $dama_site_upgrade { default upgrade; '' close; }\n\n" + blocks.join('\n\n') + '\n' : base;
 }
 
 export function productionService(store: Store, value: string): string {

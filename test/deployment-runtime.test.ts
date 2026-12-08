@@ -5,10 +5,11 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { Release, ServiceInput } from '../src/types.js';
 import { createStore } from '../src/store.js';
-import { deployNext } from '../src/deploy-worker.js';
+import { deployNext, restoreAtStartup } from '../src/deploy-worker.js';
 import { databaseRuntime, listDatabaseConnections, migrationVersion } from '../src/database-connections.js';
 import { allocateHostPort } from '../src/deployment-ports.js';
 import { nginxLocations } from '../src/routing.js';
+import { nginxUpstreamsPath } from '../src/nginx-sites.js';
 
 const commit = 'a'.repeat(40);
 const image = 'sha256:' + 'b'.repeat(64);
@@ -37,12 +38,16 @@ test('release requires a verified test deployment for the same immutable image a
   const store = createStore(':memory:');
   try {
     const p = store.createProject(project);
-    const testing = store.createService(p.id, service);
+    const testing = store.createService(p.id, { ...service, deployment: { ...service.deployment!, serveAtRoot: true } });
     const release = store.createService(p.id, { ...service, name: 'api-release', routeSegment: 'api-release',
-      deployment: { ...service.deployment!, environment: 'release' } });
+      deployment: { ...service.deployment!, environment: 'release', serveAtRoot: true } });
     assert.throws(() => store.enqueueBuild(release.id, commit), /검증된 test/);
     const testJob = store.enqueueBuild(testing.id, commit);
-    assert.ok(store.claimBuild());
+    const testPlan = store.claimBuild()?.plan;
+    assert.ok(testPlan);
+    assert.ok(testPlan.build.argv.includes('DAMA_BASE_PATH='));
+    assert.ok(testPlan.run.argv.includes('DAMA_BASE_PATH='));
+    assert.equal(testPlan.healthCheck.path, `/${p.id}/api-test/health`);
     store.recordEvidence(testJob.id, { image });
     store.finishBuild(testJob.id, { release: fixtureRelease(p.id, testJob.id, testing.routeSegment) });
     assert.throws(() => store.enqueueBuild(release.id, commit, testJob.id), /검증된 test/);
@@ -63,6 +68,38 @@ test('release requires a verified test deployment for the same immutable image a
 function fixtureRelease(projectId: string, deploymentId: string, routeSegment: string): Release {
   return { projectId, deploymentId, routeSegment, upstreamPort: 4091, container: 'previous', healthPath: '/health', image };
 }
+
+test('startup restores project ingress when reinstall retained the older environment file', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dama-upstream-reinstall-'));
+  const store = createStore(':memory:');
+  const originalPath = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = originalPath;
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const p = store.createProject(project);
+  const app = store.createService(p.id, service);
+  const job = store.enqueueBuild(app.id, commit);
+  assert.ok(store.claimBuild());
+  const release = { ...fixtureRelease(p.id, job.id, app.routeSegment), stripPrefix: true, projectIngress: true } as const;
+  store.finishBuild(job.id, { release });
+  const include = join(root, 'routes.conf');
+  const upstreams = join(root, 'service-upstreams.conf');
+  assert.equal(nginxUpstreamsPath(include), undefined);
+  await writeFile(include, '# Managed by Dama deployment worker\n' + nginxLocations([release]) + '\n');
+  await writeFile(upstreams, '');
+  assert.equal(nginxUpstreamsPath(include), upstreams);
+  const container = { Image: image, Config: { Labels: { 'team.objlabs.dama.deployment': job.id } },
+    State: { Running: true }, NetworkSettings: { Ports: { '8080/tcp': [{ HostIp: '127.0.0.1', HostPort: '4091' }] } } };
+  await writeFile(join(root, 'docker'), `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(container)}'\n`, { mode: 0o700 });
+  await writeFile(join(root, 'nginx'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  process.env.PATH = root + ':' + originalPath;
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 200, headers: { 'X-Dama-Deployment': job.id } }));
+  await restoreAtStartup(store, { include, upstreams: nginxUpstreamsPath(include), nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'https://apps.example.test' });
+  assert.match(await readFile(upstreams, 'utf8'), new RegExp(`project:${p.id} 127\\.0\\.0\\.1:4091;`));
+  assert.equal(store.activeReleases()[0].deploymentId, job.id);
+});
 
 test('migration uses a separate role and a failure keeps the live route and skips app startup', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dama-runtime-'));
@@ -133,6 +170,9 @@ esac
   await t.test('root-mounted images deploy with an inferred port and persisted upstream path', async t => {
     const published = join(root, 'published-port');
     const reportedState = join(root, 'container-state');
+    const upstreams = join(root, 'service-upstreams.conf');
+    const failReload = join(root, 'fail-reload');
+    await writeFile(upstreams, '');
     await writeFile(reportedState, 'running 0');
     await writeFile(join(bin, 'docker'), `#!/bin/sh
 case "$1" in
@@ -175,7 +215,8 @@ esac
       }
       return new Response(null, { status: request.pathname === '/healthz' ? 200 : 404 });
     });
-    assert.equal(await deployNext(store, { include, nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'http://127.0.0.1:8810' }), true);
+    const config = { include, upstreams, nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'http://127.0.0.1:8810' };
+    assert.equal(await deployNext(store, config), true);
     const active = store.activeReleases().find(item => item.serviceId === release.id)!;
     assert.equal(active.healthPath, expectedPath);
     assert.equal(active.upstreamHealthPath, '/healthz');
@@ -183,7 +224,23 @@ esac
     assert.ok(seen.includes('/healthz'));
     assert.match(await readFile(include, 'utf8'), new RegExp(`proxy_pass http://127\\.0\\.0\\.1:${active.upstreamPort}/;`));
     const deployedRoutes = await readFile(include, 'utf8');
-    const config = { include, nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'http://127.0.0.1:8810' };
+    const deployedUpstreams = await readFile(upstreams, 'utf8');
+    assert.equal(deployedUpstreams, `# Managed by Dama deployment worker\n    ${release.id} 127.0.0.1:${active.upstreamPort};\n`);
+    const site = { domain: 'app.example.test', target: `service:${release.id}`, tls: 'http', port: 0, root: true } as const;
+    store.applyNginxSites([site], false);
+
+    await writeFile(join(bin, 'nginx'), `#!/bin/sh
+if [ "$3" = "-s" ] && [ -f '${failReload}' ]; then
+  rm '${failReload}'
+  exit 1
+fi
+`, { mode: 0o700 });
+    await writeFile(failReload, '');
+    const failedReload = store.enqueueBuild(release.id, commit, testJob.id);
+    await assert.rejects(deployNext(store, config));
+    assert.equal(await readFile(include, 'utf8'), deployedRoutes);
+    assert.equal(await readFile(upstreams, 'utf8'), deployedUpstreams);
+    assert.equal(store.snapshot().buildJobs.find(job => job.id === failedReload.id)?.status, 'failed');
 
     await writeFile(reportedState, 'exited 78');
     const stopped = store.enqueueBuild(release.id, commit, testJob.id);
@@ -198,6 +255,7 @@ esac
     assert.match(diagnostic, /앱은 응답했지만.*\/health HTTP 503/);
     assert.doesNotMatch(diagnostic, /private application response/);
     assert.equal(await readFile(include, 'utf8'), deployedRoutes);
+    assert.equal(await readFile(upstreams, 'utf8'), deployedUpstreams);
     assert.ok(store.activeReleases().some(item => item.deploymentId === next.id));
   });
 });

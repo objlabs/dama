@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import type { Store } from './store.js';
-import type { JsonObject, ResourceType } from './types.js';
+import type { JsonObject, ResourceType, SharedKind } from './types.js';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { chmodSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
@@ -14,6 +14,8 @@ import { listDatabaseConnections } from './database-connections.js';
 import { createSharedEnvironment, dashboardSharedDirectory } from './shared-environment.js';
 import { createForgejo, requireLocalForgejo } from './forgejo.js';
 import { createNginxAdmin } from './nginx-admin.js';
+import { loadProjectDeployment, projectDeploymentEnvironment } from './project-deployment.js';
+import { deploymentLogs } from './deployment-logs.js';
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const assets: Record<string, readonly [string, string]> = {
@@ -136,6 +138,36 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
         }
       }
       if (req.method === 'POST' && path === '/api/mcps') return json(201, store.createMcp(mcpInput(await readJson(req))));
+      const projectPlan = path.match(/^\/api\/projects\/([\w-]+)\/deployment-plan$/);
+      if (projectPlan && req.method === 'GET') {
+        const environment = projectDeploymentEnvironment(route.searchParams.get('environment'));
+        return json(200, (await loadProjectDeployment(store, projectPlan[1], environment)).preview);
+      }
+      const projectDeployments = path.match(/^\/api\/projects\/([\w-]+)\/deployments$/);
+      if (projectDeployments && req.method === 'GET') return json(200, store.projectDeployments(projectDeployments[1]));
+      if (projectDeployments && req.method === 'POST') {
+        const projectId = projectDeployments[1];
+        const body = await readJson(req);
+        const environment = projectDeploymentEnvironment(body.environment);
+        const sha = commitSha(body.commitSha);
+        const { services } = await loadProjectDeployment(store, projectId, environment, sha);
+        const existing = store.checkProjectDeploymentServices(projectId, services.map(service => service.input));
+        const resourceRef = { postgres: 'databaseRef', minio: 'storageRef', redis: 'redisRef' } as const;
+        const managed = store.listSharedResources().filter(resource =>
+          resource.projectId === projectId && resource.environment === environment);
+        const kinds = [...new Set(services.flatMap(({ resources }, index) => resources.filter(kind => {
+          const ref = existing[index]?.deployment?.[resourceRef[kind]];
+          return !ref || managed.some(resource => resource.kind === kind && resource.id === ref);
+        })))];
+        const refs: Partial<Record<SharedKind, string>> = {};
+        if (kinds.length) {
+          const current = (await shared.list()).environments.find(item => item.environment === environment);
+          const stopped = kinds.filter(kind => !current?.services.some(service => service.kind === kind && service.status === 'running'));
+          if (stopped.length) await shared.start(environment, stopped);
+          for (const kind of kinds) refs[kind] = (await shared.provision(projectId, environment, kind)).id;
+        }
+        return json(201, { id: store.enqueueProjectDeployment(projectId, environment, sha, services, refs) });
+      }
       const services = path.match(/^\/api\/projects\/([\w-]+)\/services$/);
       if (req.method === 'POST' && services) return json(201, store.createService(services[1], serviceInput(await readJson(req))));
       const service = path.match(/^\/api\/services\/([\w-]+)$/);
@@ -158,6 +190,13 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
           throw new HttpError(400, '승격할 test 배포를 선택하세요.');
         }
         return json(201, store.enqueueBuild(serviceBuilds[1], commitSha(body.commitSha), body.promoteJobId));
+      }
+      const buildLogs = path.match(/^\/api\/build-jobs\/([a-f0-9-]{36})\/logs$/);
+      if (buildLogs && req.method === 'GET') {
+        const view = route.searchParams.get('view') ?? 'startup';
+        if (view !== 'startup' && view !== 'recent') throw new HttpError(400, '시작 로그 또는 최근 로그를 선택하세요.');
+        store.requireBuildForLogs(buildLogs[1]);
+        return json(200, await deploymentLogs(buildLogs[1], view));
       }
       const build = path.match(/^\/api\/build-jobs\/([\w-]+)$/);
       if (req.method === 'DELETE' && build) { store.cancelBuild(build[1]); return json(200, { ok: true }); }

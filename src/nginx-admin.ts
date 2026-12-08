@@ -7,7 +7,7 @@ import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
 import { allocateHostPort } from './deployment-ports.js';
-import { nginxDomain, nginxSitesConfig, productionService } from './nginx-sites.js';
+import { nginxDomain, nginxSitesConfig, nginxUpstreamBinding, nginxUpstreamsFile, productionService, rootSiteRelease } from './nginx-sites.js';
 import type { Store } from './store.js';
 import type { JsonObject, NginxSite, NginxState } from './types.js';
 import { fail, HttpError, text } from './validation.js';
@@ -115,6 +115,19 @@ export function createNginxAdmin(store: Store, options: { local: boolean; direct
   }
   function certMounts() { return ['--mount', `type=bind,source=${certDir},target=/etc/dama/certs,readonly`]; }
   async function validate(config: string, sites: NginxSite[]) {
+    const releases = store.activeReleases();
+    const roots = sites.filter(site => site.root);
+    const bindings = roots.length ? new Set((await readFile(nginxUpstreamsFile, 'utf8').catch(() => '')).split('\n')) : undefined;
+    for (const site of roots) {
+      const release = rootSiteRelease(releases, site.target);
+      if (!release) {
+        const deployment = site.target.startsWith('project:') ? '프로젝트 운영 배포' : '서비스 루트 경로 배포';
+        throw new HttpError(409, `${site.domain}에 연결할 ${deployment}를 먼저 완료하세요.`);
+      }
+      if (!bindings?.has(nginxUpstreamBinding(site.target, release.upstreamPort))) {
+        throw new HttpError(409, `${site.domain}의 활성 배포 연결이 Nginx에 없습니다. Dama 배포 워커의 시작 상태를 확인하세요.`);
+      }
+    }
     await prepare();
     await writeFile(candidate, config, { mode: 0o600 });
     try {
@@ -274,13 +287,17 @@ export function createNginxAdmin(store: Store, options: { local: boolean; direct
         port = body.port;
         const proxy = await runtime();
         if (port === proxy.httpPort || port === proxy.httpsPort) fail('Nginx 자신의 포트는 연결 대상으로 사용할 수 없습니다.');
+      } else if (!local && target.startsWith('project:')) {
+        const project = store.getProject(target.slice('project:'.length));
+        if (project.kind !== 'app') fail('웹 프로젝트를 연결 대상으로 선택하세요.');
       } else if (!local) productionService(store, target);
       else fail('로컬 포트 또는 Forgejo를 선택하세요.');
       const tls = body.tls;
       if (tls !== 'http' && tls !== 'private' && (local || (tls !== 'existing' && tls !== 'acme'))) fail('인증서 유형을 선택하세요.');
       if (tls === 'acme' && (domain === 'localhost' || isIP(domain))) fail('이 주소에는 사설 인증서를 사용하세요.');
       if (domain !== previous && settings.sites.some(site => site.domain === domain)) throw new HttpError(409, '이미 등록된 도메인입니다.');
-      const site: NginxSite = { domain, target, port, tls: tls as NginxSite['tls'] };
+      const site: NginxSite = { domain, target, port, tls: tls as NginxSite['tls'],
+        ...(!local && target !== 'forgejo' ? { root: true } : {}) };
       store.saveNginxSites([...settings.sites.filter(item => item.domain !== previous), site].sort((a, b) => a.domain.localeCompare(b.domain)));
     }),
     remove: (domain: unknown) => perform(async () => {
@@ -311,7 +328,10 @@ export function createNginxAdmin(store: Store, options: { local: boolean; direct
         return validate(render(sites), sites);
       }
       if (action === 'apply' || action === 'rollback') return apply(action === 'rollback');
-      if (action === 'reload') return reload();
+      if (action === 'reload') {
+        if (!local && store.runningBuildId()) throw new HttpError(409, '배포가 끝난 뒤 Nginx를 리로드하세요.');
+        return reload();
+      }
       if (action === 'logs' || action === 'timer') {
         if (!local) return production([action]);
         if (action === 'timer') fail('로컬 사설 인증서는 화면에서 다시 발급할 수 있습니다.');

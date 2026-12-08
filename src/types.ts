@@ -16,7 +16,7 @@ export type ForgejoStatus = {
   message?: string;
 };
 export type ForgejoRepository = { name: string; fullName: string; cloneUrl: string; branch: string; private: boolean; empty: boolean };
-export type NginxSite = { domain: string; target: string; port: number; tls: 'http' | 'private' | 'existing' | 'acme' };
+export type NginxSite = { domain: string; target: string; port: number; tls: 'http' | 'private' | 'existing' | 'acme'; root?: true };
 export type NginxState = {
   mode: 'docker' | 'systemd'; status: 'running' | 'stopped' | 'unavailable'; httpPort: number; httpsPort: number;
   bindAddress: string; lanAddresses: string[];
@@ -27,6 +27,7 @@ export type GitAuthSummary = Omit<GitAuth, 'token'>;
 export type ProjectView = Project & Address & { gitAuth: GitAuthSummary | null };
 export type PortClass = 'web' | 'api';
 export type DeployEnvironment = 'dev' | 'test' | 'release';
+export type ProjectDeployEnvironment = DeployEnvironment;
 export type SharedKind = 'postgres' | 'minio' | 'redis';
 export interface SharedResource {
   id: string; projectId: string; environment: DeployEnvironment; kind: SharedKind;
@@ -41,6 +42,7 @@ export interface ServiceDeployment {
   migration: string[];
   verification?: string[];
   portableImage: boolean;
+  serveAtRoot?: boolean;
 }
 export interface BuildEvidence {
   image: string;
@@ -78,12 +80,38 @@ export interface BuildJobSummary {
   status: BuildStatus; active: number; error: string | null;
   evidence?: BuildEvidence | null;
   hostPort?: number | null;
+  projectDeploymentId?: string | null;
+}
+export interface ProjectDeploymentStep {
+  jobId: string;
+  name: string;
+  address: string;
+  status: BuildStatus;
+  error: string | null;
+}
+export type DeploymentLogView = 'startup' | 'recent';
+export interface DeploymentLogs { output: string; truncated: boolean }
+export interface ProjectDeployment {
+  id: string;
+  environment: ProjectDeployEnvironment;
+  commitSha: string;
+  status: BuildStatus;
+  createdAt: string;
+  steps: ProjectDeploymentStep[];
+}
+export interface ProjectDeploymentPreview {
+  environment: ProjectDeployEnvironment;
+  commit: GitCommit;
+  resources: SharedKind[];
+  steps: Pick<ProjectDeploymentStep, 'name' | 'address'>[];
 }
 export interface Release {
   projectId: string; routeSegment: string; upstreamPort: number;
   deploymentId: string; container: string; healthPath: string; image: string;
   stripPrefix?: boolean;
   upstreamHealthPath?: string;
+  containerPort?: number;
+  projectIngress?: true;
 }
 export interface ClaimedBuild extends BuildJob {
   plan: DeploymentPlan | null;
@@ -91,6 +119,20 @@ export interface ClaimedBuild extends BuildJob {
 export interface BuildJob extends BuildJobSummary {
   source: Omit<DeploymentPlan['source'], 'commit'>;
   build: DeploymentPlan['build'];
+}
+export interface ComposeExecution {
+  buildArgs: Record<string, string>;
+  environment: Record<string, string>;
+  entrypoint?: string[];
+  command?: string[];
+  healthArgs?: string[];
+  projectNetwork?: { dependencies: string[] };
+  projectIngress?: { address: string };
+}
+export interface ProjectDeploymentService {
+  input: ServiceInput;
+  resources: SharedKind[];
+  execution?: ComposeExecution;
 }
 export interface DeploymentPlan {
   mode: 'preview'; executableByApi: false; projectId: string; serviceId: string; language: Language;
@@ -102,5 +144,6 @@ export interface DeploymentPlan {
   nginxRoute: { projectId: string; routeSegment: string; upstreamPort: null };
   watchPaths: string[]; requirements: string[];
   settings?: ServiceDeployment;
+  execution?: ComposeExecution;
   promotion?: { jobId: string; image: string };
 }

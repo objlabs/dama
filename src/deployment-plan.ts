@@ -12,6 +12,8 @@ export function deploymentPlan(project: Project, service: Service): DeploymentPl
     environment: 'dev', databaseRef: '', migration: [], portableImage: false
   } satisfies NonNullable<Service['deployment']>;
   const healthPath = basePath + (service.healthPath || '/health');
+  const appBasePath = settings.serveAtRoot ? '' : basePath;
+  const basePathArgs = settings.portableImage && !settings.serveAtRoot ? [] : ['--build-arg', `DAMA_BASE_PATH=${appBasePath}`];
   const port = service.containerPort || '<image-port>';
   return {
     mode: 'preview', executableByApi: false,
@@ -20,10 +22,10 @@ export function deploymentPlan(project: Project, service: Service): DeploymentPl
     basePath, defaultUrl, settings,
     build: {
       cwd: 'repository-root',
-      argv: ['docker', 'build', '--file', service.dockerfile, ...settings.portableImage ? [] : ['--build-arg', `DAMA_BASE_PATH=${basePath}`], '--tag', tag, service.buildContext]
+      argv: ['docker', 'build', '--file', service.dockerfile, ...basePathArgs, '--tag', tag, service.buildContext]
     },
     run: {
-      argv: ['docker', 'run', '--detach', '--name', container, '--restart', 'unless-stopped', '--label', `team.objlabs.dama.service=${service.id}`, '--publish', `127.0.0.1:<available-port>:${port}`, '--env', `DAMA_BASE_PATH=${basePath}`, '--env', `PORT=${port}`, tag]
+      argv: ['docker', 'run', '--detach', '--name', container, '--restart', 'unless-stopped', '--label', `team.objlabs.dama.service=${service.id}`, '--publish', `127.0.0.1:<available-port>:${port}`, '--env', `DAMA_BASE_PATH=${appBasePath}`, '--env', `PORT=${port}`, tag]
     },
     discoverPort: { argv: ['docker', 'port', container, `${port}/tcp`] },
     healthCheck: { path: healthPath, origin: 'http://127.0.0.1:<available-port>', timeoutSeconds: 30,

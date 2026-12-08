@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const source = new URL('../../public/', import.meta.url);
@@ -12,3 +12,4 @@ export function copyAssets(): void {
   for (const name of ['style.css', 'dama-icon.png']) copyFileSync(new URL(name, source), new URL(name, output));
 }
 copyAssets();
+cpSync(new URL('../../node_modules/yaml/', import.meta.url), new URL('../src/node_modules/yaml/', import.meta.url), { recursive: true });

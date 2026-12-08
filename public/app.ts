@@ -1,4 +1,4 @@
-import type { Snapshot, DeploymentPlan, Language, GitAuthSummary, GitCommit, DeployEnvironment, SharedKind, SharedResource, ForgejoStatus, ForgejoRepository, NginxState } from '../src/types.js';
+import type { Snapshot, DeploymentPlan, Language, GitAuthSummary, GitCommit, DeployEnvironment, SharedKind, SharedResource, ForgejoStatus, ForgejoRepository, NginxState, ProjectDeployEnvironment, ProjectDeployment, ProjectDeploymentPreview, ProjectView, DeploymentLogs, DeploymentLogView } from '../src/types.js';
 type EditorType = 'project' | 'service' | 'mcp' | 'binding' | 'git-auth';
 type View = 'overview' | 'projects' | 'services' | 'mcps' | 'connections' | 'activity' | 'shared';
 let state: Snapshot = { deploymentDomain: { domain: '', editable: true }, projects: [], services: [], mcps: [], bindings: [], events: [], buildJobs: [], capabilities: { deployment: false, mcpExecution: false, authentication: false } };
@@ -37,6 +37,7 @@ function errorMessage(error: unknown): string { return error instanceof Error ? 
 function isView(value: string): value is View { return Object.hasOwn(titles, value); }
 function isEditorType(value: string): value is EditorType { return ['project', 'service', 'mcp', 'binding', 'git-auth'].includes(value); }
 const escape = (value: unknown): string => String(value ?? '').replace(/[&<>"']/g, char => (({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' } as Record<string, string>)[char]));
+const serviceDisplayName = (name?: string): string => name === 'dama-domain-web' ? '커스텀 도메인 웹 · 자동 배포' : name ?? '';
 const titles = {
   overview: ['개요', '운영 공간을 한눈에.', '프로젝트와 MCP를 모으고, 필요한 곳에 연결하세요.'],
   projects: ['프로젝트', '아이디어가 실행되는 곳.', '웹 앱, API, MCP 서버를 하나의 목록에서 관리하세요.'],
@@ -64,13 +65,13 @@ function empty(icon: string, title: string, copy: string, type: EditorType | '',
 }
 function projectCards() {
   if (!state.projects.length) return empty('▦', '첫 프로젝트를 등록하세요', '운영 중인 앱이나 MCP 서버의 정보를 모아보세요.', 'project', '프로젝트 추가');
-  return `<div class="card-grid">${state.projects.map(p => `<article class="project-card"><div class="card-top"><span class="app-icon">${p.kind === 'mcp' ? '⌘' : '▦'}</span><span class="badge neutral">${state.buildJobs.some(job => job.active && state.services.some(service => service.id === job.serviceId && service.projectId === p.id)) ? '활성 배포 있음' : '미배포'}</span></div><h3>${escape(p.name)}</h3><p class="domain">${escape(p.domain || '커스텀 도메인 미설정')}</p><p class="default-address">기본 주소 · 배포 예정<small>${escape(p.defaultUrl || '기본 배포 도메인 미설정')}</small></p><div class="project-meta"><span>${p.kind === 'mcp' ? 'MCP 서버' : '애플리케이션'}</span><span>⑂ ${escape(p.branch)}</span></div><div class="card-bottom"><span>서비스 ${state.services.filter(item => item.projectId === p.id).length}개</span><button class="text-button" data-open="service" data-project="${p.id}">＋ 서비스</button>${p.repository ? `<button class="text-button" data-open="git-auth" data-project="${p.id}">Git 인증${p.gitAuth ? ' ✓' : ''}</button>` : ''}<button class="text-button danger" data-delete="projects" data-id="${p.id}" data-name="${escape(p.name)}">삭제</button></div></article>`).join('')}</div>`;
+  return `<div class="card-grid">${state.projects.map(p => `<article class="project-card"><div class="card-top"><span class="app-icon">${p.kind === 'mcp' ? '⌘' : '▦'}</span><span class="badge neutral">${state.buildJobs.some(job => job.active && state.services.some(service => service.id === job.serviceId && service.projectId === p.id)) ? '활성 배포 있음' : '미배포'}</span></div><h3>${escape(p.name)}</h3><p class="domain">${escape(p.domain || '커스텀 도메인 미설정')}</p><p class="default-address">기본 주소 · 배포 예정<small>${escape(p.defaultUrl || '기본 배포 도메인 미설정')}</small></p><div class="project-meta"><span>${p.kind === 'mcp' ? 'MCP 서버' : '애플리케이션'}</span><span>⑂ ${escape(p.branch)}</span></div><div class="card-bottom"><span>서비스 ${state.services.filter(item => item.projectId === p.id).length}개</span>${p.repository ? `<button class="button primary small" data-project-deploy="${p.id}">프로젝트 배포</button><button class="text-button" data-open="git-auth" data-project="${p.id}">Git 인증${p.gitAuth ? ' ✓' : ''}</button>` : ''}<button class="text-button" data-open="service" data-project="${p.id}">＋ 서비스</button><button class="text-button danger" data-delete="projects" data-id="${p.id}" data-name="${escape(p.name)}">삭제</button></div></article>`).join('')}</div>`;
 }
 
 const languageNames: Record<Language, string> = { python: 'Python', rust: 'Rust', typescript: 'TypeScript' };
 function serviceTable() {
   if (!state.services.length) return empty('▦', '프로젝트에 서비스를 추가하세요', '같은 저장소에 있는 웹 앱, API, MCP를 서로 다른 서비스로 설정하세요.', state.projects.length ? 'service' : 'project', state.projects.length ? '서비스 추가' : '프로젝트 추가');
-  return `<div class="table-wrap"><table><thead><tr><th>프로젝트 / 서비스</th><th>빌드 설정</th><th>접속 경로 / 포트</th><th>작업</th></tr></thead><tbody>${state.services.map(item => `<tr><td><strong>${escape(item.name)}</strong><small>${escape(state.projects.find(p => p.id === item.projectId)?.name)} · ${languageNames[item.language]} · ${item.kind === 'mcp' ? 'MCP' : '앱'}</small></td><td><span class="endpoint">${escape(item.dockerfile)}</span><small>컨텍스트: ${escape(item.buildContext)}</small><small>소스: ${escape(item.sourcePath)}</small></td><td><span class="endpoint">${escape(item.basePath)}/</span><small>내부 포트 ${item.containerPort || '자동 확인'} · ${state.buildJobs.some(job => job.active && job.serviceId === item.id) ? '활성 배포 있음' : '미배포'}</small></td><td><div class="service-actions"><button class="text-button" data-plan="${item.id}">배포 계획</button><button class="text-button" data-edit="${item.id}">편집</button><button class="text-button danger" data-delete="services" data-id="${item.id}" data-name="${escape(item.name)}">삭제</button></div></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>프로젝트 / 서비스</th><th>빌드 설정</th><th>접속 경로 / 포트</th><th>작업</th></tr></thead><tbody>${state.services.map(item => `<tr><td><strong>${escape(serviceDisplayName(item.name))}</strong><small>${escape(state.projects.find(p => p.id === item.projectId)?.name)} · ${languageNames[item.language]} · ${item.kind === 'mcp' ? 'MCP' : '앱'}</small></td><td><span class="endpoint">${escape(item.dockerfile)}</span><small>컨텍스트: ${escape(item.buildContext)}</small><small>소스: ${escape(item.sourcePath)}</small></td><td><span class="endpoint">${escape(item.basePath)}/</span><small>내부 포트 ${item.containerPort || '자동 확인'} · ${state.buildJobs.some(job => job.active && job.serviceId === item.id) ? '활성 배포 있음' : '미배포'}</small></td><td><div class="service-actions"><button class="text-button" data-plan="${item.id}">배포 계획</button><button class="text-button" data-edit="${item.id}">편집</button><button class="text-button danger" data-delete="services" data-id="${item.id}" data-name="${escape(item.name)}">삭제</button></div></td></tr>`).join('')}</tbody></table></div>`;
 }
 
 function buildQueue() {
@@ -82,11 +83,63 @@ function buildQueue() {
     const label = job.active ? `활성${job.hostPort ? ` · 호스트 ${job.hostPort}` : ''}` : status[job.status];
     const evidence = job.evidence;
     const detail = evidence ? `<small title="${escape(evidence.image)}">이미지 ${escape(evidence.image.slice(7, 19))}${evidence.migrationVersion ? ` · DB ${escape(evidence.migrationVersion)}` : ''}</small>` : '';
-    const action = job.status === 'queued' ? `<button class="text-button" data-cancel-build="${escape(job.id)}">취소</button>` : '';
-    return `<tr><td>${escape(project?.name)} / ${escape(service?.name)}</td><td><code class="endpoint" title="${escape(job.commitSha)}">${escape(job.commitSha.slice(0, 12))}</code></td><td>${new Date(job.createdAt).toLocaleString('ko-KR')}</td><td>${label}${job.error ? `<small>${escape(job.error)}</small>` : ''}${detail}</td><td>${action}</td></tr>`;
+    const action = job.status === 'queued' ? `<button class="text-button" data-cancel-build="${escape(job.id)}">${job.projectDeploymentId ? '프로젝트 배포 취소' : '취소'}</button>` : deploymentLogButton(job.id, serviceDisplayName(service?.name) || '서비스');
+    return `<tr><td>${escape(project?.name)} / ${escape(serviceDisplayName(service?.name))}</td><td><code class="endpoint" title="${escape(job.commitSha)}">${escape(job.commitSha.slice(0, 12))}</code></td><td>${new Date(job.createdAt).toLocaleString('ko-KR')}</td><td>${label}${job.error ? `<small>${escape(job.error)}</small>` : ''}${detail}</td><td>${action}</td></tr>`;
   }).join('');
   return `<div class="table-wrap"><table><thead><tr><th>프로젝트 / 서비스</th><th>커밋</th><th>등록 시각</th><th>상태</th><th>작업</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
+
+function deploymentLogButton(id: string, name: string): string {
+  return `<button type="button" class="text-button" data-log-job="${escape(id)}" data-log-service="${escape(name)}" aria-label="${escape(name)} 로그 보기">로그 보기</button>`;
+}
+
+const deploymentLogDialog = $<HTMLDialogElement>('#deployment-log-dialog');
+let logSession: { jobId: string; view: DeploymentLogView; request: number } | undefined;
+
+async function showDeploymentLogs(view: DeploymentLogView) {
+  const session = logSession;
+  if (!session) return;
+  session.view = view;
+  const requestVersion = ++session.request;
+  const output = $('#deployment-log-output');
+  const errorMessageElement = $('#deployment-log-error');
+  const status = $('#deployment-log-status');
+  output.textContent = '';
+  output.hidden = errorMessageElement.hidden = true;
+  status.textContent = '앱 로그를 불러오는 중…';
+  $('#deployment-logs-startup').setAttribute('aria-pressed', String(view === 'startup'));
+  $('#deployment-logs-recent').setAttribute('aria-pressed', String(view === 'recent'));
+  try {
+    const logs = await request<DeploymentLogs>(`/api/build-jobs/${session.jobId}/logs?view=${view}`);
+    if (logSession !== session || requestVersion !== session.request) return;
+    const description = view === 'startup' ? '최근 실행이 시작된 뒤 첫 1분' : '최근 200줄';
+    status.textContent = !logs.output.trim() ? `${description} 동안 기록된 로그가 없습니다.`
+      : logs.truncated ? `${description} 중 표시 한도에 들어가는 부분입니다.` : description;
+    output.textContent = logs.output;
+    output.hidden = !logs.output.trim();
+  } catch (error) {
+    if (logSession !== session || requestVersion !== session.request) return;
+    status.textContent = '';
+    errorMessageElement.textContent = errorMessage(error);
+    errorMessageElement.hidden = false;
+  }
+}
+
+function openDeploymentLogs(jobId: string, service: string) {
+  logSession = { jobId, view: 'startup', request: 0 };
+  $('#deployment-log-title').textContent = `${service} 앱 로그`;
+  deploymentLogDialog.showModal();
+  void showDeploymentLogs('startup');
+}
+
+$('#close-deployment-logs').onclick = () => deploymentLogDialog.close();
+deploymentLogDialog.addEventListener('close', () => {
+  logSession = undefined;
+  $('#deployment-log-output').replaceChildren();
+});
+$('#deployment-logs-startup').onclick = () => void showDeploymentLogs('startup');
+$('#deployment-logs-recent').onclick = () => void showDeploymentLogs('recent');
+$('#reload-deployment-logs').onclick = () => { if (logSession) void showDeploymentLogs(logSession.view); };
 
 function mcpTable() {
   if (!state.mcps.length) return empty('⌘', '연결할 도구를 모아보세요', '외부 MCP를 등록하거나 직접 배포할 MCP를 연결하세요.', 'mcp', 'MCP 등록');
@@ -197,7 +250,7 @@ function nginxPanel() {
   const selected = nginx.sites.find(site => site.domain === nginxEdit);
   const applied = nginx.applied;
   const sameSite = (site: NginxState['sites'][number], other?: NginxState['sites'][number]) =>
-    Boolean(other && site.target === other.target && site.port === other.port && site.tls === other.tls);
+    Boolean(other && site.target === other.target && site.port === other.port && site.tls === other.tls && site.root === other.root);
   const editedDomains = nginx.sites.filter(site => !sameSite(site, applied.find(item => item.domain === site.domain))).map(site => site.domain);
   const removedDomains = applied.filter(site => !nginx!.sites.some(item => item.domain === site.domain)).map(site => site.domain);
   const statuses = { running: '실행 중', stopped: '중지', unavailable: '연결 확인 필요' };
@@ -218,8 +271,10 @@ function nginxPanel() {
       <br>HTTP를 외부에 제공하는 경우 · 외부 TCP 80 → ${escape(nginx.bindAddress)}:${nginx.httpPort}</p>`
       : '<p class="field-note">LAN 주소를 선택하고 Nginx를 시작하면 공유기에 입력할 주소와 포트가 표시됩니다.</p>'}` : '';
   const targets = local ? choice('port', '이 Mac의 앱 포트', selected?.target ?? 'port')
-    : state.services.filter(service => state.buildJobs.some(job => job.serviceId === service.id && job.active))
-      .map(service => choice('service:' + service.id, (state.projects.find(project => project.id === service.projectId)?.name ?? '') + ' / ' + service.name, selected?.target ?? '')).join('');
+    : state.projects.filter(project => project.kind === 'app').map(project =>
+      choice('project:' + project.id, project.name + ' · 프로젝트 운영 배포', selected?.target ?? '')).join('')
+      + state.services.filter(service => state.buildJobs.some(job => job.serviceId === service.id && job.active))
+      .map(service => choice('service:' + service.id, (state.projects.find(project => project.id === service.projectId)?.name ?? '') + ' / ' + serviceDisplayName(service.name), selected?.target ?? '')).join('');
   const tlsOptions = [['http','HTTP'], ['private','사설 CA'], ...(!local ? [['existing','기존 운영 인증서'], ['acme','Let’s Encrypt']] : [])]
     .map(([value, label]) => choice(value, label, selected?.tls ?? 'http')).join('');
   const rows = nginx.sites.map(site => {
@@ -227,7 +282,8 @@ function nginxPanel() {
     const active = sameSite(site, saved);
     const port = site.tls === 'http' ? nginx!.httpPort : nginx!.httpsPort;
     const target = site.target === 'forgejo' ? 'Forgejo' : site.target === 'port' ? `127.0.0.1:${site.port}`
-      : state.services.find(service => 'service:' + service.id === site.target)?.name ?? '서비스';
+      : state.projects.find(project => 'project:' + project.id === site.target)?.name
+        ?? (serviceDisplayName(state.services.find(service => 'service:' + service.id === site.target)?.name) || '서비스');
     const link = `${site.tls === 'http' ? 'http' : 'https'}://${site.domain}${local ? ':' + port : ''}`;
     return `<tr><td><strong>${escape(site.domain)}</strong><small>${escape(target)} · ${active ? '적용됨' : '초안'}</small>
       ${active && port && nginx!.status === 'running' ? `<small><a href="${escape(link)}" target="_blank" rel="noopener">열기 ↗</a></small>` : ''}</td>
@@ -398,7 +454,151 @@ function render() {
     : view === 'connections' ? section('프로젝트별 MCP 연결', connections(), connect)
     : section('변경 이력', activity());
 }
-const field = (label: string, name: string, placeholder = '', required = false, type = 'text'): string => `<label>${label}<input name="${name}" type="${type}" placeholder="${placeholder}" ${required ? 'required' : ''} maxlength="${type === 'url' ? 2048 : 253}"></label>`;
+const field = (label: string, name: string, placeholder = '', required = false, type = 'text', help = ''): string =>
+  `<label>${label}<input name="${name}" type="${type}" placeholder="${placeholder}" ${required ? 'required' : ''} maxlength="${type === 'url' ? 2048 : 253}" ${help ? `aria-describedby="help-${name}"` : ''}></label>${help ? `<p class="deployment-field-help" id="help-${name}">${help}</p>` : ''}`;
+const deploymentEnvironmentNames: Record<DeployEnvironment, string> = {
+  dev: '개발 (dev)', test: '테스트 (test)', release: '운영 (release)'
+};
+const projectDeployDialog = $<HTMLDialogElement>('#project-deploy-dialog');
+type ProjectDeploymentDialog = {
+  project: ProjectView;
+  plan?: ProjectDeploymentPreview;
+  history?: ProjectDeployment[];
+  busy: boolean;
+  refreshVersion: number;
+  timer?: ReturnType<typeof setTimeout>;
+};
+let projectDeploymentDialog: ProjectDeploymentDialog | undefined;
+const projectDeployStatus = { queued: '대기 중', running: '배포 중', deployed: '완료', failed: '중단' };
+
+function updateProjectDeployButtons(session: ProjectDeploymentDialog) {
+  const pending = session.history?.some(item => item.status === 'queued' || item.status === 'running');
+  for (const selector of ['#project-deploy-dev', '#project-deploy-test', '#project-deploy-release', '#start-project-deploy']) {
+    $<HTMLButtonElement>(selector).disabled = session.busy || Boolean(pending);
+  }
+}
+
+function projectDeployError(error: unknown) {
+  $('#project-deploy-error').textContent = errorMessage(error);
+  $('#project-deploy-error').hidden = false;
+}
+
+async function refreshProjectDeployments(session: ProjectDeploymentDialog) {
+  clearTimeout(session.timer);
+  const version = ++session.refreshVersion;
+  try {
+    const history = await request<ProjectDeployment[]>(`/api/projects/${session.project.id}/deployments`);
+    if (projectDeploymentDialog !== session || session.refreshVersion !== version) return;
+    const recent = ['dev', 'test', 'release'].flatMap(environment => {
+      const item = history.find(entry => entry.environment === environment);
+      return item ? [item] : [];
+    });
+    if (JSON.stringify(session.history) !== JSON.stringify(history)) {
+      $('#project-deploy-history').innerHTML = recent.map(item => `
+        <section class="deployment-guide">
+          <h3>${deploymentEnvironmentNames[item.environment]} · ${projectDeployStatus[item.status]}</h3>
+          <p>코드 버전 <code>${escape(item.commitSha.slice(0, 8))}</code></p>
+          <ol>${item.steps.map(step => `<li><strong>${escape(serviceDisplayName(step.name))}</strong> · ${projectDeployStatus[step.status]}
+            ${step.status === 'deployed' && step.address.startsWith('https://') ? `<a href="${escape(step.address)}" target="_blank" rel="noopener">접속 주소 열기</a>` : ''}
+            ${step.status !== 'queued' ? deploymentLogButton(step.jobId, serviceDisplayName(step.name)) : ''}
+            ${step.error ? `<div>${escape(step.error)}</div>` : ''}</li>`).join('')}</ol>
+        </section>`).join('');
+    }
+    const wasPending = session.history?.some(item => item.status === 'queued' || item.status === 'running');
+    session.history = history;
+    updateProjectDeployButtons(session);
+    if (recent.some(item => item.status === 'queued' || item.status === 'running')) {
+      session.timer = setTimeout(() => void refreshProjectDeployments(session), 3000);
+    } else if (wasPending) {
+      await refresh();
+    }
+  } catch (error) {
+    if (projectDeploymentDialog === session && session.refreshVersion === version) projectDeployError(error);
+  }
+}
+
+function openProjectDeployment(project: ProjectView) {
+  const session: ProjectDeploymentDialog = { project, busy: false, refreshVersion: 0 };
+  projectDeploymentDialog = session;
+  $('#project-deploy-title').textContent = `${project.name} 프로젝트 배포`;
+  $('#project-deploy-preview').hidden = $('#project-deploy-error').hidden = true;
+  $('#project-deploy-history').replaceChildren();
+  $('#project-deploy-message').textContent = '배포할 환경을 선택하세요. 운영에는 테스트 배포를 마친 코드 버전을 사용합니다.';
+  updateProjectDeployButtons(session);
+  projectDeployDialog.showModal();
+  void refreshProjectDeployments(session);
+}
+
+async function previewProjectDeployment(environment: ProjectDeployEnvironment) {
+  const session = projectDeploymentDialog;
+  if (!session || session.busy) return;
+  session.busy = true;
+  session.plan = undefined;
+  updateProjectDeployButtons(session);
+  $('#project-deploy-preview').hidden = $('#project-deploy-error').hidden = true;
+  $('#project-deploy-message').textContent = '저장소에서 배포 설정을 읽는 중…';
+  try {
+    const plan = await request<ProjectDeploymentPreview>(`/api/projects/${session.project.id}/deployment-plan?environment=${environment}`);
+    if (projectDeploymentDialog !== session) return;
+    session.plan = plan;
+    $('#project-preview-title').textContent = `${deploymentEnvironmentNames[environment]} 배포 순서`;
+    $('#project-preview-version').textContent = [`코드 버전 ${plan.commit.sha.slice(0, 8)}`, plan.commit.subject].filter(Boolean).join(' · ');
+    $('#project-preview-database').hidden = !plan.resources.length;
+    $('#project-preview-database').textContent = `${plan.resources.map(kind => sharedLabels[kind]).join(', ')} 연결을 자동으로 준비합니다.`;
+    $('#project-preview-steps').innerHTML = plan.steps.map(step => `<li><strong>${escape(serviceDisplayName(step.name))}</strong> <code>${escape(step.address)}</code></li>`).join('');
+    $('#start-project-deploy').textContent = { dev: '개발 배포 시작', test: '테스트 배포 시작', release: '운영 배포 시작' }[environment];
+    $('#project-deploy-message').textContent = '';
+    $('#project-deploy-preview').hidden = false;
+  } catch (error) {
+    if (projectDeploymentDialog === session) {
+      $('#project-deploy-message').textContent = '';
+      projectDeployError(error);
+    }
+  } finally {
+    session.busy = false;
+    if (projectDeploymentDialog === session) updateProjectDeployButtons(session);
+  }
+}
+
+async function submitProjectDeployment() {
+  const session = projectDeploymentDialog;
+  if (!session?.plan || session.busy) return;
+  const { commit, environment } = session.plan;
+  session.busy = true;
+  updateProjectDeployButtons(session);
+  $('#project-deploy-error').hidden = true;
+  $('#project-deploy-message').textContent = session.plan.resources.length ? '데이터 연결을 준비하고 배포를 등록하는 중…' : '배포를 등록하는 중…';
+  try {
+    await request(`/api/projects/${session.project.id}/deployments`, 'POST', { environment, commitSha: commit.sha });
+    if (projectDeploymentDialog !== session) return;
+    session.plan = undefined;
+    $('#project-deploy-preview').hidden = true;
+    $('#project-deploy-message').textContent = '프로젝트 배포를 등록했습니다.';
+    await refreshProjectDeployments(session);
+    await refresh();
+  } catch (error) {
+    if (projectDeploymentDialog === session) {
+      $('#project-deploy-message').textContent = '';
+      projectDeployError(error);
+    }
+  } finally {
+    session.busy = false;
+    if (projectDeploymentDialog === session) updateProjectDeployButtons(session);
+  }
+}
+
+$('#close-project-deploy').onclick = () => projectDeployDialog.close();
+projectDeployDialog.addEventListener('close', () => {
+  clearTimeout(projectDeploymentDialog?.timer);
+  projectDeploymentDialog = undefined;
+});
+$('#project-deploy-dev').onclick = () => void previewProjectDeployment('dev');
+$('#project-deploy-test').onclick = () => void previewProjectDeployment('test');
+$('#project-deploy-release').onclick = () => void previewProjectDeployment('release');
+$('#start-project-deploy').onclick = () => void submitProjectDeployment();
+$('#refresh-project-deploy').onclick = () => {
+  if (projectDeploymentDialog) void refreshProjectDeployments(projectDeploymentDialog);
+};
 const options = (items: readonly { id: string; name: string }[]): string => items.map(item => `<option value="${item.id}">${escape(item.name)}</option>`).join('');
 function gitFields(auth?: GitAuthSummary | null): string {
   return '<div class="git-fields">' +
@@ -455,9 +655,9 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
   editingServiceId = serviceId;
   editingGitProjectId = gitProject?.id ?? '';
   $<HTMLFormElement>('#editor-form').reset(); $('#form-error').hidden = true;
-  $('#dialog-title').textContent = { service: serviceId ? '서비스 편집' : '서비스 추가', project: '프로젝트 추가', mcp: 'MCP 등록', binding: '프로젝트에 MCP 연결', 'git-auth': 'Git 인증 관리' }[type];
+  $('#dialog-title').textContent = { service: serviceId ? '서비스 배포 설정' : '서비스 추가', project: '프로젝트 추가', mcp: 'MCP 등록', binding: '프로젝트에 MCP 연결', 'git-auth': 'Git 인증 관리' }[type];
   $<HTMLButtonElement>('#submit-dialog').disabled = false;
-  $('#submit-dialog').textContent = type === 'git-auth' ? (gitProject?.gitAuth ? 'PAT 교체' : 'PAT 저장') : '등록하기';
+  $('#submit-dialog').textContent = type === 'git-auth' ? (gitProject?.gitAuth ? 'PAT 교체' : 'PAT 저장') : serviceId ? '설정 저장' : '등록하기';
   if (type === 'project') $('#form-fields').innerHTML = field('프로젝트 이름', 'name', 'my-awesome-app', true) + '<label>프로젝트 유형<select name="kind"><option value="app">애플리케이션</option><option value="mcp">MCP 서버</option></select></label>' + '<label>공용 Forgejo 저장소<select id="forgejo-picker"><option value="">직접 URL 입력</option></select></label><p id="forgejo-picker-note" class="field-note" role="status">저장소 목록을 불러오는 중…</p>' + field('Git 저장소 URL · 선택', 'repository', 'https://github.com/you/project', false, 'url') + field('배포 브랜치', 'branch', 'main', true) + field('도메인 · 선택', 'domain', 'app.example.com') + '<details class="git-auth-panel"><summary>비공개 저장소 인증</summary>' + gitFields() + '</details>';
   if (type === 'project') {
     control('branch').value = 'main';
@@ -475,29 +675,57 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
     control('gitToken').required = true;
   }
   if (type === 'service') {
-    $('#form-fields').innerHTML = `<label>프로젝트<select name="projectId" required aria-label="프로젝트"><option value="">프로젝트 선택</option>${options(state.projects)}</select></label>`
-      + field('관리 화면에 표시할 이름', 'name', 'backend', true)
-      + field('주소 끝에 붙일 단어 · 선택', 'routeSegment', 'api')
-      + '<p class="field-note">예를 들어 api를 입력하면 프로젝트 주소 뒤에 /api/가 붙습니다. 비워 두면 프로젝트 주소를 그대로 사용합니다.</p><p id="service-address-preview" class="field-note endpoint" aria-live="polite"></p>'
-      + '<details class="deployment-guide"><summary>배포 전에 확인할 항목</summary><ul><li>Dockerfile이 없으면 Dama가 npm의 시작 스크립트와 잠금 파일, 또는 Python의 requirements.txt와 Procfile에서 빌드 방법을 찾습니다.</li><li>앱은 컨테이너 안에서 <code>0.0.0.0</code>으로 요청을 받습니다. 포트를 비우면 Dama가 이미지의 <code>PORT</code> 또는 <code>EXPOSE</code>에서 찾습니다.</li><li>상태 확인 경로를 비우면 Dama가 <code>/health</code>, <code>/healthz</code>, <code>/readyz</code>, <code>/health/ready</code>를 확인합니다.</li></ul></details>'
-      + '<div class="field-row"><label>언어<select name="language" aria-label="언어"><option value="python">Python</option><option value="rust">Rust</option><option value="typescript">TypeScript</option></select></label><label>서비스 유형<select name="kind" aria-label="서비스 유형"><option value="app">애플리케이션</option><option value="mcp">MCP 서버</option></select></label></div>'
-      + field('소스 경로', 'sourcePath', 'apps/api', true) + field('Dockerfile 경로 · 저장소 루트 기준', 'dockerfile', 'apps/api/Dockerfile', true) + field('빌드 컨텍스트 · 저장소 루트 기준', 'buildContext', '.', true) + '<div class="field-row">' + field('컨테이너 내부 포트', 'containerPort', '자동 확인', false, 'number') + field('상태 확인 경로', 'healthPath', '자동 확인') + '</div>' + field('변경 감지 경로 · 쉼표로 구분', 'watchPaths', 'apps/api/**, packages/shared/**') + `
-      <div class="field-row">
-        <label>호스트 포트 유형<select name="portClass"><option value="web">웹앱 · 3000–3999</option><option value="api">API · 4000–4999</option></select></label>
-        <label>배포 환경<select name="environment"><option value="dev">dev</option><option value="test">test</option><option value="release">release</option></select></label>
-      </div>
-      <label>기존 DB 연결<select name="databaseRef"><option value="">연결 없음</option></select></label>
-      <div class="field-row"><label>공용 MinIO<select name="storageRef"><option value="">연결 없음</option></select></label>
-        <label>공용 Redis<select name="redisRef"><option value="">연결 없음</option></select></label></div>
-      <details class="deployment-guide"><summary>DB·MinIO·Redis 연결 방법</summary>
-        <p>공용 환경에서 배포할 환경을 시작하세요. 프로젝트 자원에서 프로젝트와 같은 환경을 선택해 자원을 준비한 뒤, 여기에서 필요한 자원만 선택하세요.</p>
-        <ul><li><strong>PostgreSQL</strong> · 앱에서 <code>DATABASE_URL</code>을 읽습니다. 스키마 변경은 아래 마이그레이션 명령을 사용합니다.</li>
-        <li><strong>MinIO</strong> · 앱에서 <code>S3_ENDPOINT</code>, 버킷과 S3 접근 키를 읽습니다. 엔드포인트는 컨테이너 내부 주소입니다.</li>
-        <li><strong>Redis</strong> · <code>REDIS_URL</code>로 접속하고 <code>REDIS_KEY_PREFIX</code>를 키와 채널 앞에 붙입니다.</li></ul>
-      </details>
-      <label>배포 전 마이그레이션 명령 (JSON 배열)<input name="migration" placeholder='["/app/migrate"]' maxlength="8000"></label>
-      <label id="test-command-field">test 검증 명령 (JSON 배열)<input name="verification" placeholder='["/app/verify"]' maxlength="8000"></label>
-      <label class="checkbox-line"><input type="checkbox" name="portableImage"> test에서 검증한 동일 이미지로 release 배포</label>`;
+    $('#form-fields').innerHTML = `
+      <fieldset class="deployment-fields">
+        <legend>서비스와 접속 주소</legend>
+        <label>프로젝트<select name="projectId" required><option value="">프로젝트 선택</option>${options(state.projects)}</select></label>
+        ${field('관리 화면에 표시할 이름', 'name', 'backend', true)}
+        <label>사용할 환경<select name="environment" aria-describedby="help-environment">${Object.entries(deploymentEnvironmentNames).map(([value, name]) => `<option value="${value}">${name}</option>`).join('')}</select></label>
+        <p class="deployment-field-help" id="help-environment">개발 중이면 개발, 배포를 미리 확인하려면 테스트, 실제 사용자에게 제공하려면 운영을 고르세요. 연결할 데이터도 이 환경을 기준으로 선택합니다.</p>
+        ${field('주소 끝에 붙일 단어 · 선택', 'routeSegment', 'api', false, 'text', '예를 들어 <code>api</code>를 입력하면 프로젝트 주소 뒤에 <code>/api/</code>가 붙습니다. 비워 두면 프로젝트 주소를 그대로 사용합니다.')}
+        <p id="service-address-preview" class="field-note endpoint" aria-live="polite"></p>
+      </fieldset>
+      <fieldset class="deployment-fields">
+        <legend>앱을 만드는 방법</legend>
+        <div class="field-row"><label>프로그래밍 언어<select name="language"><option value="python">Python</option><option value="rust">Rust</option><option value="typescript">TypeScript</option></select></label>
+          <label>서비스 유형<select name="kind"><option value="app">애플리케이션</option><option value="mcp">MCP 서버</option></select></label></div>
+        ${field('앱 코드가 있는 폴더', 'sourcePath', 'apps/api', true, 'text', '저장소에서 이 서비스의 코드가 있는 폴더입니다. 저장소 맨 위에 있으면 <code>.</code>을 입력하세요.')}
+        ${field('빌드 방법을 적어 둔 파일 (Dockerfile)', 'dockerfile', 'apps/api/Dockerfile', true, 'text', '저장소 맨 위를 기준으로 파일 위치를 적습니다. 기본값 <code>Dockerfile</code>을 찾지 못하면 Dama가 앱 폴더를 확인하고, 지원하는 npm·Python 프로젝트는 빌드 방법을 자동으로 찾습니다.')}
+        ${field('빌드에 사용할 폴더 (빌드 컨텍스트)', 'buildContext', '.', true, 'text', 'Docker가 빌드할 때 파일을 읽을 수 있는 범위입니다. 앱과 공용 코드가 여러 폴더에 나뉘어 있으면 저장소 전체를 뜻하는 <code>.</code>을 사용하세요.')}
+      </fieldset>
+      <fieldset class="deployment-fields">
+        <legend>앱 실행과 정상 작동 확인</legend>
+        ${field('앱이 컨테이너 안에서 사용하는 포트', 'containerPort', '자동 확인', false, 'number', '예를 들어 앱이 <code>0.0.0.0:4000</code>에서 요청을 받으면 <code>4000</code>을 입력하세요. 비우면 Dama가 Docker 이미지 설정에서 찾습니다.')}
+        <label>서버가 앱에 연결할 포트 범위<select name="portClass" aria-describedby="help-portClass"><option value="web">웹 화면 · 3000–3999</option><option value="api">API / MCP · 4000–4999</option></select></label>
+        <p class="deployment-field-help" id="help-portClass">Dama가 서버 내부에서 쓸 빈 번호를 이 범위에서 자동으로 고릅니다. 사용자는 위의 접속 주소로 들어옵니다.</p>
+        ${field('앱이 켜졌는지 확인할 경로', 'healthPath', '/health', false, 'text', '로그인 없이 성공 응답을 주는 앱 내부 경로를 적으세요. 비우면 Dama가 <code>/health</code>, <code>/healthz</code>, <code>/readyz</code>, <code>/health/ready</code>를 순서대로 확인합니다.')}
+        <label class="checkbox-line"><input type="checkbox" name="serveAtRoot" aria-describedby="help-serveAtRoot"> 커스텀 도메인의 루트 경로(/)로 배포</label>
+        <p class="deployment-field-help" id="help-serveAtRoot">앱을 접두사 없이 빌드합니다. 배포 후 공용 환경의 Nginx에서 도메인을 연결하세요.</p>
+      </fieldset>
+      <fieldset class="deployment-fields">
+        <legend>데이터 연결 · 필요한 경우</legend>
+        <p class="deployment-field-help">목록에 필요한 연결이 없으면 공용 환경에서 해당 환경을 시작하고, 프로젝트 자원에서 같은 환경의 자원을 준비하세요.</p>
+        <label>데이터베이스 (PostgreSQL)<select name="databaseRef"><option value="">연결 없음</option></select></label>
+        <div class="field-row"><label>파일 저장소 (MinIO)<select name="storageRef"><option value="">연결 없음</option></select></label>
+          <label>캐시·메시지 저장소 (Redis)<select name="redisRef"><option value="">연결 없음</option></select></label></div>
+        <details class="deployment-guide"><summary>앱이 연결 정보를 읽는 방법</summary>
+          <ul><li>PostgreSQL은 <code>DATABASE_URL</code>을 읽습니다.</li>
+          <li>MinIO는 <code>S3_ENDPOINT</code>, 버킷과 S3 접근 키를 읽습니다.</li>
+          <li>Redis는 <code>REDIS_URL</code>로 접속하고 <code>REDIS_KEY_PREFIX</code>를 키와 채널 앞에 붙입니다.</li></ul>
+        </details>
+        <label>배포 전에 DB 구조를 준비할 명령 (마이그레이션)<input name="migration" aria-describedby="help-migration" placeholder='["/app/migrate"]' maxlength="8000"></label>
+        <p class="deployment-field-help" id="help-migration">연결한 DB에 테이블을 만들거나 구조를 갱신해야 할 때 입력하세요. 명령과 인자를 <code>["node","migrate.js"]</code>처럼 적습니다.</p>
+      </fieldset>
+      <fieldset class="deployment-fields">
+        <legend>테스트와 운영 배포</legend>
+        <div id="test-command-field">
+          <label>테스트 환경에서 실행할 검사 명령<input name="verification" aria-describedby="help-verification" placeholder='["/app/verify"]' maxlength="8000"></label>
+          <p class="deployment-field-help" id="help-verification">예를 들어 앱이 DB를 읽을 수 있는지 검사하는 명령을 <code>["node","verify.js"]</code>처럼 적습니다.</p>
+        </div>
+        <label class="checkbox-line"><input type="checkbox" name="portableImage" aria-describedby="help-portableImage"> 테스트를 통과한 빌드를 운영에서 재사용</label>
+        <p class="deployment-field-help" id="help-portableImage">테스트와 운영 서비스 모두에서 켜면 운영 배포 시 검사를 통과한 테스트 빌드가 필요합니다. 앱이 빌드할 때 접속 주소를 확정한다면 두 환경에서 이 옵션을 끄고 주소별로 빌드하세요.</p>
+        ${field('변경을 추적할 파일이나 폴더 · 선택', 'watchPaths', 'apps/api/**, packages/shared/**', false, 'text', '여러 경로는 쉼표로 구분하세요. 현재는 목록을 저장하며 자동 배포는 실행하지 않습니다.')}
+      </fieldset>`;
     const item = state.services.find(item => item.id === serviceId);
     const defaults = item ?? { name: '', projectId: projectId || state.projects[0]?.id || '', language: 'python', kind: 'app', sourcePath: '.', dockerfile: 'Dockerfile', buildContext: '.', healthPath: '', routeSegment: '' };
     for (const key of ['projectId','name','language','kind','sourcePath','dockerfile','buildContext','healthPath','routeSegment'] as const) control(key).value = defaults[key];
@@ -509,6 +737,7 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
     control('migration').value = settings?.migration.length ? JSON.stringify(settings.migration) : '';
     control('verification').value = settings?.verification?.length ? JSON.stringify(settings.verification) : '';
     $<HTMLInputElement>('[name=portableImage]').checked = settings?.portableImage ?? !item;
+    $<HTMLInputElement>('[name=serveAtRoot]').checked = settings?.serveAtRoot === true;
     const environmentSelect = control('environment');
     const projectSelect = control('projectId');
     const routeInput = control('routeSegment');
@@ -607,6 +836,10 @@ async function verifyGit(button: HTMLButtonElement) {
 }
 document.addEventListener('click', async event => {
   const button = event.target instanceof Element ? event.target.closest('button') : null; if (!button) return;
+  if (button.dataset.logJob) {
+    openDeploymentLogs(button.dataset.logJob, button.dataset.logService ?? '서비스');
+    return;
+  }
   if (button.dataset.view && isView(button.dataset.view)) {
     view = button.dataset.view; render();
     if (view === 'shared') void Promise.all([loadShared(), loadForgejo(), loadNginx()]).catch(showError);
@@ -639,6 +872,11 @@ document.addEventListener('click', async event => {
     await changeShared(`/api/shared-environments/${button.dataset.stopShared}/stop`, { confirmed: true });
   }
   if (button.dataset.open && isEditorType(button.dataset.open)) openEditor(button.dataset.open, button.dataset.project ?? '');
+  if (button.dataset.projectDeploy) {
+    const project = state.projects.find(item => item.id === button.dataset.projectDeploy);
+    if (project) openProjectDeployment(project);
+    return;
+  }
   if (button.hasAttribute('data-check-git')) await verifyGit(button);
   if (button.hasAttribute('data-remove-git') && editingGitProjectId && confirm('저장된 PAT를 삭제할까요?')) {
     button.disabled = true;
@@ -657,11 +895,11 @@ document.addEventListener('click', async event => {
       const service = state.services.find(item => item.id === lastPlan?.serviceId);
       $('#plan-build-source').textContent = service?.dockerfile === 'Dockerfile'
         ? `Dockerfile 우선 · 없으면 ${service.sourcePath}에서 자동 생성`
-        : service ? `${service.dockerfile} · 빌드 컨텍스트 ${service.buildContext}` : '서비스 설정 확인';
+        : service ? `${service.dockerfile} · 빌드에 사용할 폴더 ${service.buildContext === '.' ? '저장소 전체 (.)' : service.buildContext}` : '서비스 설정 확인';
       $('#plan-listen-address').textContent = service?.containerPort ? `0.0.0.0:${service.containerPort}` : '이미지에서 자동 확인';
-      $('#plan-base-path').textContent = lastPlan.basePath;
+      $('#plan-base-path').textContent = lastPlan.defaultUrl || `${lastPlan.basePath}/`;
       $('#plan-health-path').textContent = lastPlan.healthCheck.detectPath ? '실행 후 자동 확인' : `${service?.healthPath ?? lastPlan.healthCheck.path} (지정됨)`;
-      $('#plan-environment').textContent = lastPlan.settings?.environment ?? 'dev';
+      $('#plan-environment').textContent = deploymentEnvironmentNames[lastPlan.settings?.environment ?? 'dev'];
       const form = $<HTMLFormElement>('#queue-build-form');
       form.reset();
       form.hidden = !lastPlan.source.repository;
@@ -717,9 +955,9 @@ $<HTMLFormElement>('#editor-form').addEventListener('submit', async event => {
       if (body.migration) migration = JSON.parse(String(body.migration));
       if (body.environment === 'test' && body.verification) verification = JSON.parse(String(body.verification));
     }
-    catch { $('#form-error').textContent = '마이그레이션과 검증 명령을 JSON 배열로 입력하세요.'; $('#form-error').hidden = false; return; }
-    body.deployment = { portClass: body.portClass, environment: body.environment, databaseRef: body.databaseRef, storageRef: body.storageRef, redisRef: body.redisRef, migration, verification, portableImage: body.portableImage === 'on' };
-    for (const key of ['portClass', 'environment', 'databaseRef', 'storageRef', 'redisRef', 'migration', 'verification', 'portableImage']) delete body[key];
+    catch { $('#form-error').textContent = 'DB 준비 명령과 테스트 검사 명령을 ["node","파일.js"] 형식으로 입력하세요.'; $('#form-error').hidden = false; return; }
+    body.deployment = { portClass: body.portClass, environment: body.environment, databaseRef: body.databaseRef, storageRef: body.storageRef, redisRef: body.redisRef, migration, verification, portableImage: body.portableImage === 'on', serveAtRoot: body.serveAtRoot === 'on' };
+    for (const key of ['portClass', 'environment', 'databaseRef', 'storageRef', 'redisRef', 'migration', 'verification', 'portableImage', 'serveAtRoot']) delete body[key];
     if (String(body.containerPort ?? '').trim()) body.containerPort = Number(body.containerPort);
     else delete body.containerPort;
     body.watchPaths = String(body.watchPaths ?? '').split(',').map(path => path.trim()).filter(Boolean);
@@ -793,8 +1031,8 @@ function configurePromotion(plan: DeploymentPlan) {
   select.disabled = !active;
   select.required = !!active;
   $<HTMLButtonElement>('#queue-build-submit').disabled = !active;
-  $('#queue-build-note').textContent = active ? 'test에서 검증한 이미지와 커밋으로 배포합니다.' : '';
-  select.replaceChildren(new Option('test 이미지 선택', ''));
+  $('#queue-build-note').textContent = '';
+  select.replaceChildren(new Option('테스트 빌드 선택', ''));
   if (!active) return false;
   const jobs = state.buildJobs.filter(job => job.status === 'deployed' && job.evidence?.verifiedAt && state.services.some(service =>
     service.id === job.serviceId && service.projectId === plan.projectId && service.deployment?.environment === 'test' && service.deployment.portableImage));
@@ -802,6 +1040,10 @@ function configurePromotion(plan: DeploymentPlan) {
     const service = state.services.find(entry => entry.id === job.serviceId);
     select.add(new Option(`${service?.name} · ${job.commitSha.slice(0, 12)}`, job.id));
   }
+  $('#queue-build-note').textContent = jobs.length
+    ? '같은 저장소와 빌드 설정으로 검사를 통과한 테스트 빌드를 선택하세요.'
+    : '재사용할 테스트 빌드가 없습니다. 같은 프로젝트의 테스트 서비스에서 빌드 재사용을 켜고 검사 명령을 설정한 뒤 먼저 배포하세요.';
+  $<HTMLButtonElement>('#queue-build-submit').disabled = !jobs.length;
   return true;
 }
 async function loadDeploymentCommits(plan: DeploymentPlan) {
@@ -815,7 +1057,7 @@ async function loadDeploymentCommits(plan: DeploymentPlan) {
   retry.disabled = true;
   error.hidden = true;
   commits.replaceChildren(new Option('커밋을 불러오는 중…', ''));
-  note.textContent = `${plan.source.branch} 브랜치`;
+  note.textContent = `${plan.source.branch} 브랜치에서 배포할 코드 버전을 선택하세요.`;
   try {
     const items = await request<GitCommit[]>(`/api/services/${plan.serviceId}/commits`);
     if (!isCurrent()) return;

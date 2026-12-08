@@ -88,6 +88,72 @@ export function fetchGitCommit(repository: string, sha: string, auth: GitAuth, c
   return authenticatedGit(['-c', 'protocol.file.allow=never', 'fetch', '--no-tags', '--no-recurse-submodules', '--depth=1', '--', repository, sha], repository, auth, 120_000, cwd, forgejoOrigin);
 }
 
+export async function fetchGitRevision(repository: string, sha: string, branch: string, cwd: string, auth?: GitAuth, forgejoOrigin?: string): Promise<void> {
+  const url = gitRepository(repository, forgejoOrigin);
+  const run = (args: string[]) => exec('git', args, { cwd, env: gitEnvironment(), timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true });
+  const fetch = async (ref: string, shallow: boolean) => {
+    const args = ['-c', 'protocol.file.allow=never', '-c', 'http.followRedirects=false', 'fetch', '--no-tags', '--no-recurse-submodules',
+      ...(shallow ? ['--depth=1'] : []), '--', url.href, ref];
+    if (auth) await authenticatedGit(args, url.href, auth, 120_000, cwd, forgejoOrigin);
+    else await run(args);
+  };
+  try {
+    try { await fetch(sha, true); }
+    catch {
+      // Some hosts advertise branch tips only. Fetch the branch and verify the pinned commit locally.
+      if (!branch) throw new Error('Missing deployment branch');
+      await fetch('refs/heads/' + branch, false);
+    }
+    if ((await run(['rev-parse', '--verify', sha + '^{commit}'])).stdout.trim() !== sha) {
+      throw new Error('Git revision mismatch');
+    }
+  } catch {
+    throw new HttpError(422, '선택한 코드 버전을 가져오지 못했습니다. Git 주소, 브랜치와 읽기 권한을 확인하세요.');
+  }
+}
+
+const composeFiles = ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'];
+
+export async function readDeploymentSource(repository: string, sha: string, branch: string, auth?: GitAuth, forgejoOrigin?: string) {
+  const url = gitRepository(repository, forgejoOrigin);
+  const cwd = await mkdtemp(join(tmpdir(), 'dama-project-deploy-'));
+  const run = (args: string[]) => exec('git', args, { cwd, env: gitEnvironment(), timeout: 30_000, maxBuffer: 128 * 1024, windowsHide: true });
+  try {
+    await run(['init', '--quiet', '--template=']);
+    await fetchGitRevision(url.href, sha, branch, cwd, auth, forgejoOrigin);
+    const { stdout } = await run(['ls-tree', sha, '--', ...composeFiles, 'dama.json',
+      'Dockerfile', 'package.json', 'package-lock.json', 'requirements.txt', 'Procfile']);
+    const files = new Set(stdout.split('\n').flatMap(line => {
+      const match = /^100(?:644|755) blob [a-f0-9]+\t(.+)$/.exec(line);
+      return match ? [match[1]] : [];
+    }));
+    const read = async (path: string) => {
+      const blob = sha + ':' + path;
+      const size = Number((await run(['cat-file', '-s', blob])).stdout.trim());
+      if (size > 32 * 1024) throw new HttpError(422, `${path}은 32KB까지 읽을 수 있습니다.`);
+      return (await run(['cat-file', 'blob', blob])).stdout;
+    };
+    const compose = composeFiles.find(path => files.has(path));
+    if (compose) return { path: compose, compose: await read(compose) } as const;
+    if (files.has('dama.json')) return { path: 'dama.json', manifest: await read('dama.json') } as const;
+    if (files.has('Dockerfile')) return { path: 'Dockerfile', language: 'typescript' } as const;
+    if (files.has('package.json') && files.has('package-lock.json')) {
+      const source: unknown = JSON.parse(await read('package.json'));
+      if (source && typeof source === 'object' && 'scripts' in source && source.scripts &&
+          typeof source.scripts === 'object' && 'start' in source.scripts && typeof source.scripts.start === 'string' &&
+          source.scripts.start.trim() && !('workspaces' in source && source.workspaces)) {
+        return { path: 'package.json', language: 'typescript' } as const;
+      }
+    }
+    if (files.has('requirements.txt') && files.has('Procfile') && /^web:[ \t]*\S/m.test(await read('Procfile'))) {
+      return { path: 'Procfile', language: 'python' } as const;
+    }
+    throw new HttpError(422, '저장소에서 Dockerfile, Compose 또는 지원하는 시작 명령을 찾지 못했습니다.');
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+}
+
 export async function recentGitCommits(repository: string, branch: string, auth?: GitAuth, forgejoOrigin?: string): Promise<GitCommit[]> {
   if (!repository) fail('프로젝트에 Git 저장소를 먼저 등록하세요.');
   const url = new URL(repository);

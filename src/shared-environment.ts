@@ -165,13 +165,13 @@ export function createSharedEnvironment(store: Store, dataDirectory: string) {
   }
   return {
     async list() { return { environments: await Promise.all(environments.map(status)), resources: store.listSharedResources() }; },
-    start(environment: DeployEnvironment) {
+    start(environment: DeployEnvironment, requested: readonly SharedKind[] = kinds) {
       return exclusive(environment, async () => {
         const admin = await ensureSecrets(environment).catch(() => {
           throw new HttpError(503, `${environment} 공용 환경의 비밀 파일을 읽거나 준비하지 못했습니다. 저장 경로, 여유 공간과 접근 권한을 확인하세요.`);
         });
         try {
-          await docker([...base, 'up', '-d', '--no-recreate', '--wait', ...kinds], variables(environment), undefined, 240_000);
+          await docker([...base, 'up', '-d', '--no-recreate', '--wait', ...requested], variables(environment), undefined, 240_000);
         } catch (error) {
           if (!(error instanceof SharedDockerError)) throw error;
           const current = await status(environment);
@@ -179,11 +179,11 @@ export function createSharedEnvironment(store: Store, dataDirectory: string) {
           const states: Record<string, string> = {
             absent: '미설치', created: '생성됨', exited: '종료됨', starting: '준비 중', restarting: '재시작 중', unhealthy: '상태 검사 실패'
           };
-          const problems = current.available ? current.services.filter(service => service.status !== 'running')
+          const problems = current.available ? current.services.filter(service => requested.includes(service.kind) && service.status !== 'running')
             .map(service => `${labels[service.kind]} ${states[service.status] ?? '상태 확인 필요'}`) : [];
           throw new HttpError(503, `${environment} 공용 환경 시작 실패. ${error.message}${problems.length ? ' ' + problems.join(', ') + '.' : ''}`);
         }
-        await waitForRedis(environment, admin.redis);
+        if (requested.includes('redis')) await waitForRedis(environment, admin.redis);
         return status(environment);
       });
     },

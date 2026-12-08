@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createStore } from './store.js';
 import { deployNext, recoverDeployment, restoreAtStartup, waitForDeploymentDependencies } from './deploy-worker.js';
 import { configuredDeploymentDomain } from './routing.js';
+import { nginxUpstreamsPath } from './nginx-sites.js';
 
 async function main(): Promise<void> {
   const mode = process.argv[2] ?? '--once';
@@ -10,7 +11,7 @@ async function main(): Promise<void> {
     throw new Error('사용법: npm run deploy:worker -- [--once|--watch|--boot-watch|--recover]');
   }
   const watching = mode === '--watch' || mode === '--boot-watch';
-  const { DAMA_NGINX_INCLUDE, DAMA_NGINX_CONFIG, DAMA_NGINX_PROBE } = process.env;
+  const { DAMA_NGINX_INCLUDE, DAMA_NGINX_UPSTREAMS, DAMA_NGINX_CONFIG, DAMA_NGINX_PROBE } = process.env;
   if (!DAMA_NGINX_INCLUDE || !DAMA_NGINX_CONFIG) throw new Error('DAMA_NGINX_INCLUDE과 DAMA_NGINX_CONFIG를 지정하세요.');
   const domain = configuredDeploymentDomain();
   if (!DAMA_NGINX_PROBE && !domain) throw new Error('DAMA_DEPLOYMENT_DOMAIN 또는 DAMA_NGINX_PROBE를 지정하세요.');
@@ -18,7 +19,8 @@ async function main(): Promise<void> {
   if (probe.href !== probe.origin + '/' || !(probe.protocol === 'https:' || probe.protocol === 'http:' && probe.hostname === '127.0.0.1')) {
     throw new Error('검증 주소는 HTTPS origin 또는 로컬 127.0.0.1 HTTP origin이어야 합니다.');
   }
-  const config = { include: resolve(DAMA_NGINX_INCLUDE), nginxConfig: resolve(DAMA_NGINX_CONFIG), probeOrigin: probe.origin };
+  const config = { include: resolve(DAMA_NGINX_INCLUDE), upstreams: nginxUpstreamsPath(DAMA_NGINX_INCLUDE, DAMA_NGINX_UPSTREAMS),
+    nginxConfig: resolve(DAMA_NGINX_CONFIG), probeOrigin: probe.origin };
   const store = createStore(resolve(process.env.DAMA_DB ?? 'data/dama.sqlite'));
   let stopping = false;
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { stopping = true; });

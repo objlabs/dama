@@ -18,7 +18,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps
 
 새 Linux VM에 운영용으로 설치할 때는 `sudo bash scripts/install-linux-vm.sh --domain apps.example.com`를 사용합니다. 기존 인증서나 Route 53 DNS 검증 발급을 연결하는 옵션은 [Linux VM 설치](docs/windows-vm-startup.md)를 확인하세요.
 
-Node.js 22.11 이상이 필요합니다. 서버·브라우저·테스트 소스는 TypeScript이며 TypeScript와 Node 타입 정의를 개발 의존성으로 사용합니다. 실행 코드는 Node 내장 모듈과 SQLite를 사용하고 GitHub Actions는 필요하지 않습니다. Node.js 22의 SQLite 실험적 기능 경고가 표시될 수 있습니다.
+Node.js 22.11 이상이 필요합니다. 서버·브라우저·테스트 소스는 TypeScript입니다. Dama는 Node.js의 SQLite와 Compose 파일을 읽는 YAML 파서를 사용합니다. Node.js 22의 SQLite 실험적 기능 경고가 표시될 수 있습니다.
 
 ```sh
 npm ci
@@ -92,6 +92,8 @@ MCP는 Streamable HTTP 연결 메타데이터를 등록합니다. 연결 상태�
 서비스 화면의 **배포 계획**에서 프로젝트 브랜치의 최근 커밋을 선택해 빌드 작업을 등록할 수 있습니다. 최신 커밋이 기본으로 선택됩니다. 등록 시점의 커밋 SHA, 저장소와 Docker 빌드 설정을 SQLite에 저장하며, 같은 서비스와 커밋은 한 번만 대기열에 등록됩니다. 대기 중인 작업을 취소할 수 있습니다. 워커가 실행 중이면 등록한 커밋을 배포합니다. GitHub 웹훅은 후속 작업입니다.
 
 ## 배포 워커
+
+저장소를 연결한 뒤 **프로젝트 배포**에서 개발·테스트·운영 중 선택할 수 있습니다. Dama가 Compose의 빌드 방법과 실행 순서를 읽고, 선택한 환경에 필요한 데이터 연결을 준비합니다. [프로젝트 배포 사용 방법](docs/deployment-worker.md#프로젝트를-한-번에-배포)
 
 서비스의 **배포 계획**에서 커밋을 선택해 작업을 등록하면 워커가 Git 체크아웃, Docker 빌드·실행, 상태 확인, Nginx 경로 전환을 처리합니다. Nginx include와 기존 인증서를 연결하는 방법은 [배포 워커 실행](docs/deployment-worker.md)을 참고하세요. Windows 부팅 작업은 [WSL 자동 설치](docs/windows-wsl-install.md)에서, Hyper-V 구성은 [Linux VM 자동 시작·복구](docs/windows-vm-startup.md)에서 확인하세요.
 

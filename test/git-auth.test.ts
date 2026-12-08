@@ -9,7 +9,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { checkGitAuth, fetchGitCommit, gitAuthInput } from '../src/git-auth.js';
+import { createApp } from '../src/server.js';
+import { createSharedEnvironment } from '../src/shared-environment.js';
+import type { ProjectDeployment, ProjectDeploymentPreview, Release } from '../src/types.js';
+import { HttpError } from '../src/validation.js';
 import { createStore } from '../src/store.js';
+import { deployNext } from '../src/deploy-worker.js';
+import { nginxLocations } from '../src/routing.js';
+import { nginxSitesConfig, rootSiteRelease } from '../src/nginx-sites.js';
 
 const exec = promisify(execFile);
 const demoToken = 'fixture-pat-only-for-test';
@@ -63,7 +70,29 @@ test('HTTPS connection check and exact commit fetch prove PAT authentication and
   const runGit = (cwd: string, ...args: string[]) => exec('git', args, { cwd });
   await runGit(source, 'init', '--quiet');
   await writeFile(join(source, 'readme'), 'private fixture');
-  await runGit(source, 'add', 'readme');
+  await mkdir(join(source, 'apps', 'web'), { recursive: true });
+  await writeFile(join(source, 'apps', 'web', 'Dockerfile'), 'FROM scratch\n');
+  await writeFile(join(source, 'docker-compose.yml'), `
+services:
+  web:
+    build: { context: ".", dockerfile: apps/web/Dockerfile }
+    expose: [3000]
+    depends_on: [api]
+    environment: { PUBLIC_MODE: workspace }
+  api:
+    build: &api-build { context: ".", dockerfile: apps/api/Dockerfile }
+    environment: { DATABASE_URL: null }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+  migrate:
+    build: *api-build
+    environment: { DATABASE_URL: null }
+    depends_on: [db]
+    entrypoint: [node, apps/api/migrate.mjs]
+  db:
+    image: postgres:17-alpine
+`);
+  await runGit(source, 'add', 'readme', 'docker-compose.yml', 'apps/web/Dockerfile');
   await runGit(source, '-c', 'user.name=Dama Test', '-c', 'user.email=dama@example.test', 'commit', '--quiet', '-m', 'fixture');
   const sha = (await runGit(source, 'rev-parse', 'HEAD')).stdout.trim();
   await runGit(root, 'clone', '--quiet', '--bare', source, join(root, 'team', 'project.git'));
@@ -136,4 +165,227 @@ test('HTTPS connection check and exact commit fetch prove PAT authentication and
   await assert.rejects(checkGitAuth(origin + '/team/redirect.git', auth), /PAT의 저장소 읽기 권한/);
   assert.equal(redirectDestinationHits, 0);
   assert.doesNotMatch(await readFile(join(checkout, '.git', 'config'), 'utf8'), new RegExp(demoToken));
+
+  await t.test('project deployment reads the commit, prepares PostgreSQL, and gates subsequent steps', async t => {
+    const database = join(root, 'project-deploy.sqlite');
+    const store = createStore(database);
+    const shared = createSharedEnvironment(store, join(root, 'shared'));
+    const running = new Set<string>();
+    const started: string[] = [];
+    let failProvision = true;
+    const app = createApp(store, {
+      ...shared,
+      async list() {
+        return {
+          environments: (['dev', 'test', 'release'] as const).map(environment => ({
+            environment, available: true, services: [{ kind: 'postgres' as const, status: running.has(environment) ? 'running' : 'absent' }]
+          })), resources: store.listSharedResources()
+        };
+      },
+      async start(environment, kinds) {
+        assert.deepEqual(kinds, ['postgres']);
+        running.add(environment);
+        started.push(environment);
+        return (await this.list()).environments.find(item => item.environment === environment)!;
+      },
+      async provision(projectId, environment, kind) {
+        assert.equal(kind, 'postgres');
+        assert.ok(running.has(environment));
+        const { resource } = store.ensureSharedResource(projectId, environment, kind);
+        if (failProvision) {
+          failProvision = false;
+          throw new HttpError(503, 'fixture PostgreSQL unavailable');
+        }
+        return store.finishSharedResource(resource.id);
+      }
+    });
+    app.listen(0, '127.0.0.1');
+    await once(app, 'listening');
+    t.after(async () => { await new Promise<void>(done => app.close(() => done())); store.close(); });
+    const base = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
+    const branch = (await runGit(source, 'branch', '--show-current')).stdout.trim();
+    const project = store.createProject({ name: 'DepotRelay', kind: 'app', repository: url, branch, domain: '' }, auth);
+    const path = `${base}/api/projects/${project.id}`;
+    const preview = (environment: string) => fetch(path + '/deployment-plan?environment=' + environment);
+    const queue = (environment: string, commitSha = sha) => fetch(path + '/deployments', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ environment, commitSha })
+    });
+    const history = async () => await fetch(path + '/deployments').then(response => response.json()) as ProjectDeployment[];
+
+    assert.equal((await preview('release')).status, 409);
+    assert.equal((await queue('release')).status, 409);
+    const dev = await (await preview('dev')).json() as ProjectDeploymentPreview;
+    assert.deepEqual(dev.steps.map(step => step.name), ['api-dev', 'web-dev']);
+    assert.deepEqual(dev.resources, ['postgres']);
+    const draftResponse = await preview('test');
+    assert.equal(draftResponse.status, 200);
+    const draft = await draftResponse.json() as ProjectDeploymentPreview;
+    assert.equal(draft.commit.sha, sha);
+    assert.deepEqual(draft.steps.map(step => step.name), ['api-test', 'web-test']);
+    assert.equal(draft.steps[1].address, `/${project.id}/test/`);
+    assert.deepEqual(started, []);
+    assert.equal((await queue('test')).status, 503);
+    const pendingResource = store.listSharedResources()[0];
+    assert.ok(pendingResource && !pendingResource.ready);
+    assert.equal(store.snapshot().services.length, 0);
+
+    const concurrent = await Promise.all([queue('test'), queue('test')]);
+    assert.deepEqual(concurrent.map(response => response.status).sort(), [201, 409]);
+    const webJob = store.snapshot().buildJobs.find(job => store.getService(job.serviceId).name === 'web-test')!;
+    assert.throws(() => store.remove('services', webJob.serviceId), /활성 서비스 경로/);
+    const apiJob = store.claimBuild()!;
+    assert.equal(apiJob.plan!.settings!.databaseRef, pendingResource.id);
+    assert.deepEqual(apiJob.plan!.settings!.migration, ['node', 'apps/api/migrate.mjs']);
+    assert.equal(store.getService(apiJob.serviceId).name, 'api-test');
+    assert.equal((await history())[0].status, 'running');
+    assert.throws(() => store.cancelBuild(webJob.id), /배포 단계가 실행 중/);
+    store.finishBuild(apiJob.id, { error: 'fixture migration failed' });
+    assert.equal(store.claimBuild(), undefined);
+    assert.deepEqual((await history())[0].steps.map(step => step.status), ['failed', 'failed']);
+    assert.match((await history())[0].steps[1].error!, /api-test 배포가 실패/);
+    assert.equal((await preview('release')).status, 409);
+
+    const services = store.snapshot().services.map(service => service.id);
+    assert.equal((await queue('test')).status, 201);
+    store.cancelBuild(store.snapshot().buildJobs.find(job => job.status === 'queued')!.id);
+    assert.equal(store.claimBuild(), undefined);
+    assert.match((await history())[0].steps[1].error!, /취소되어 실행하지 않았습니다/);
+    assert.equal((await queue('test')).status, 201);
+    const restartedWorker = createStore(database);
+    try {
+      const expected = ['api-test', 'web-test'];
+      for (const name of expected) {
+        const job = restartedWorker.claimBuild()!;
+        assert.equal(job.commitSha, sha);
+        assert.equal(restartedWorker.getService(job.serviceId).name, name);
+        if (name === 'web-test') {
+          assert.equal(job.plan?.execution?.environment.PUBLIC_MODE, 'workspace');
+          assert.deepEqual(job.plan?.execution?.projectNetwork?.dependencies, ['api-test']);
+        }
+        const release: Release = { projectId: project.id, routeSegment: job.plan!.nginxRoute.routeSegment,
+          upstreamPort: name === 'api-test' ? 4999 : 3999, deploymentId: job.id, container: name,
+          healthPath: job.plan!.healthCheck.path, image: 'sha256:' + 'a'.repeat(64) };
+        restartedWorker.finishBuild(job.id, { release });
+        if (name === 'api-test') assert.equal(restartedWorker.activeReleases().length, 0);
+      }
+    } finally { restartedWorker.close(); }
+    assert.deepEqual(store.snapshot().services.map(service => service.id), services);
+    assert.equal(store.listSharedResources().length, 1);
+    assert.equal((await history())[0].status, 'deployed');
+    assert.throws(() => store.enqueueBuild(webJob.serviceId, sha), /프로젝트 배포를 사용/);
+    const previous = store.activeReleases();
+    assert.equal((await queue('test')).status, 201);
+    const readyApi = store.claimBuild()!;
+    store.finishBuild(readyApi.id, { release: { ...previous.find(item => item.routeSegment === 'api-test')!, deploymentId: readyApi.id } });
+    assert.deepEqual(store.activeReleases(), previous);
+    store.finishBuild(store.claimBuild()!.id, { error: '웹 상태 확인 실패' });
+    assert.deepEqual(store.activeReleases(), previous);
+    const domain = { domain: 'domain.example.test', target: `project:${project.id}`, port: 0, tls: 'existing', root: true } as const;
+    store.saveNginxSites([domain]);
+    assert.equal((await queue('release', 'f'.repeat(40))).status, 409);
+    const releaseDraft = await preview('release');
+    assert.equal(releaseDraft.status, 200);
+    const releasePreview = await releaseDraft.json() as ProjectDeploymentPreview;
+    assert.equal(releasePreview.commit.sha, sha);
+    assert.deepEqual(releasePreview.steps.map(step => step.address), [
+      `/${project.id}/api/`, `/${project.id}/`, 'https://domain.example.test/'
+    ]);
+    assert.equal((await queue('release')).status, 201);
+    assert.deepEqual(started, ['test', 'release']);
+    const production = (await history())[0];
+    assert.deepEqual(production.steps.map(step => step.name), ['api', 'web', 'dama-domain-web']);
+    assert.equal(production.steps[2].address, 'https://domain.example.test/');
+    const productionJob = store.claimBuild()!;
+    assert.equal(productionJob.commitSha, sha);
+    assert.equal(productionJob.plan!.settings!.environment, 'release');
+    assert.equal(productionJob.plan!.settings!.databaseRef, store.listSharedResources().find(item => item.environment === 'release')!.id);
+    const releaseStep = (job: typeof productionJob, port: number): Release => ({
+      ...job.plan!.nginxRoute, healthPath: job.plan!.healthCheck.path, upstreamPort: port,
+      deploymentId: job.id, container: job.id, image: 'sha256:' + 'a'.repeat(64)
+    });
+    store.finishBuild(productionJob.id, { release: { ...releaseStep(productionJob, 4998), containerPort: 3001 } });
+    assert.equal(store.stagedProjectReleases(production.id)[0].name, 'api');
+    const webRelease = store.claimBuild()!;
+    assert.equal(webRelease.plan?.settings?.serveAtRoot, false);
+    store.finishBuild(webRelease.id, { release: releaseStep(webRelease, 3998) });
+    const domainRelease = store.claimBuild()!;
+    assert.deepEqual(domainRelease.plan?.execution?.projectNetwork?.dependencies, ['api']);
+    assert.equal(domainRelease.plan?.settings?.serveAtRoot, true);
+    assert.ok(domainRelease.plan?.build.argv.includes('DAMA_BASE_PATH='));
+    assert.deepEqual(store.activeReleases(), previous);
+    store.finishBuild(domainRelease.id, { error: 'fixture production cleanup' });
+    assert.deepEqual(store.activeReleases(), previous);
+    assert.equal((await queue('dev')).status, 201);
+    const devJob = store.claimBuild()!;
+    assert.equal(devJob.plan?.settings?.environment, 'dev');
+    assert.equal(devJob.plan?.settings?.databaseRef, store.listSharedResources().find(item => item.environment === 'dev')?.id);
+    store.finishBuild(devJob.id, { error: 'fixture dev cleanup' });
+
+    await t.test('domain web connects to the staged API before switching the project', async t => {
+      assert.equal((await queue('release')).status, 201);
+      const { id } = (await history())[0];
+      const api = store.claimBuild()!;
+      const apiContainer = `dama-release-${api.id}`;
+      store.finishBuild(api.id, { release: { ...releaseStep(api, 4998), container: apiContainer, containerPort: 3001, stripPrefix: true } });
+      const web = store.claimBuild()!;
+      store.finishBuild(web.id, { release: releaseStep(web, 3998) });
+      const domainJob = store.snapshot().buildJobs.find(job => job.status === 'queued')!;
+      const include = join(root, 'routes.conf');
+      const upstreams = join(root, 'service-upstreams.conf');
+      const dockerTrace = join(root, 'docker-run.json');
+      const bin = join(root, 'docker-bin');
+      await mkdir(bin);
+      await writeFile(include, '# Managed by Dama deployment worker\n' + nginxLocations(previous) + '\n');
+      await writeFile(upstreams, '');
+      await writeFile(join(bin, 'nginx'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      await writeFile(join(bin, 'docker'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const trace = ${JSON.stringify(dockerTrace)};
+switch (args[0]) {
+  case 'network':
+    if (args[1] === 'inspect') console.log(args.at(-1));
+    break;
+  case 'build': break;
+  case 'image': console.log('sha256:' + 'a'.repeat(64)); break;
+  case 'run':
+    fs.writeFileSync(trace, JSON.stringify({ args, api: process.env.API_INTERNAL_URL }));
+    break;
+  case 'port':
+    const run = JSON.parse(fs.readFileSync(trace, 'utf8')).args;
+    console.log(run[run.indexOf('--publish') + 1].replace(/:3000\\/tcp$/, ''));
+    break;
+  case 'inspect': console.log('running 0'); break;
+  default: process.exitCode = 1;
+}
+`, { mode: 0o700 });
+      const originalPath = process.env.PATH;
+      process.env.PATH = bin + ':' + originalPath;
+      t.after(() => { process.env.PATH = originalPath; });
+      t.mock.method(globalThis, 'fetch', async (input: string) => {
+        const request = new URL(input);
+        if (request.port !== '18810') return new Response(null, { status: request.pathname === '/health' ? 200 : 404 });
+        const candidate = store.runningCandidate(domainJob.id);
+        const routes = [...previous, ...store.stagedProjectReleases(id), ...(candidate ? [candidate] : [])];
+        const route = routes.find(item => item.healthPath === request.pathname);
+        return new Response(null, route ? { status: 200, headers: { 'X-Dama-Deployment': route.deploymentId } } : { status: 404 });
+      });
+      assert.equal(await deployNext(store, { include, upstreams, nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'http://127.0.0.1:18810' }), true);
+      const run = JSON.parse(await readFile(dockerTrace, 'utf8'));
+      assert.equal(run.api, `http://${apiContainer}:3001`);
+      assert.ok(run.args.includes(`dama-project-${project.id}-release`));
+      assert.ok(run.args.includes('API_INTERNAL_URL'));
+      const live = rootSiteRelease(store.activeReleases(), domain.target);
+      assert.equal(live?.deploymentId, domainJob.id);
+      assert.ok((await readFile(upstreams, 'utf8')).includes(`project:${project.id} 127.0.0.1:${live?.upstreamPort};`));
+      assert.ok(nginxSitesConfig([domain], store, false).includes(`domain.example.test project:${project.id};`));
+    });
+    const ingress = rootSiteRelease(store.activeReleases(), domain.target);
+    assert.ok(ingress);
+    const olderBinding = { ...domain, target: `service:${ingress.serviceId}` };
+    store.saveNginxSites([olderBinding]);
+    store.applyNginxSites([olderBinding], false);
+    const nextPreview = await (await preview('release')).json() as ProjectDeploymentPreview;
+    assert.equal(nextPreview.steps.find(step => step.name === 'dama-domain-web')?.address, `https://${domain.domain}/`);
+  });
 });

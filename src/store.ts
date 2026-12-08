@@ -1,6 +1,6 @@
 import type { SupportedValueType } from 'node:sqlite';
-import type { ForgejoSettings, NginxSite } from './types.js';
-import type { Project, ProjectInput, ProjectView, GitAuth, GitAuthSummary, Service, ServiceInput, ServiceRow, McpInput, McpServer, Binding, BindingInput, Activity, Snapshot, ResourceType, BuildJob, BuildJobSummary, ClaimedBuild, Release, BuildEvidence, DeploymentPlan, SharedResource, SharedKind, DeployEnvironment } from './types.js';
+import type { ComposeExecution, ForgejoSettings, NginxSite, ProjectDeploymentService } from './types.js';
+import type { Project, ProjectInput, ProjectView, GitAuth, GitAuthSummary, Service, ServiceInput, ServiceRow, McpInput, McpServer, Binding, BindingInput, Activity, Snapshot, ResourceType, BuildJob, BuildJobSummary, ClaimedBuild, Release, BuildEvidence, DeploymentPlan, SharedResource, SharedKind, DeployEnvironment, ProjectDeployment, ProjectDeployEnvironment } from './types.js';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { deploymentDomain, HttpError } from './validation.js';
@@ -116,6 +116,88 @@ export function createStore(path: string) {
       if (service.projectId !== project.id || service.kind !== 'mcp') throw new HttpError(400, '해당 프로젝트의 MCP 유형 서비스를 선택하세요.');
     } else if (project.kind !== 'mcp') throw new HttpError(400, 'MCP 유형 프로젝트 또는 MCP 서비스를 선택하세요.');
   }
+  function pendingProjectDeployment(projectId: string) {
+    return queryOne(`
+      SELECT 1 FROM project_deployments JOIN build_jobs ON build_jobs.projectDeploymentId=project_deployments.id
+      WHERE project_deployments.projectId=? AND build_jobs.status IN ('queued','running') LIMIT 1
+    `, projectId);
+  }
+  function testedProjectCommit(projectId: string, sha?: string): string | undefined {
+    return queryOne<{ commitSha: string }>(`
+      SELECT p.commitSha FROM project_deployments p
+      WHERE p.projectId=? AND p.environment='test' AND (? IS NULL OR p.commitSha=?)
+        AND p.stepCount=(SELECT count(*) FROM build_jobs WHERE projectDeploymentId=p.id AND status='deployed' AND staged=0)
+      ORDER BY p.rowid DESC LIMIT 1
+    `, projectId, sha ?? null, sha ?? null)?.commitSha;
+  }
+  function projectDeploymentServices(projectId: string, inputs: ServiceInput[]): (Service | undefined)[] {
+    requireRecord(getProject(projectId));
+    if (pendingProjectDeployment(projectId)) throw new HttpError(409, '이 프로젝트의 배포가 진행 중입니다.');
+    return inputs.map(input => {
+      const byName = queryOne<ServiceRow>('SELECT * FROM services WHERE projectId=? AND name=?', projectId, input.name);
+      const byRoute = queryOne<{ name: string }>('SELECT name FROM services WHERE projectId=? AND routeSegment=?', projectId, input.routeSegment);
+      const prior = byName && formatService(byName);
+      if ((byRoute && byRoute.name !== input.name) || (prior &&
+        (prior.routeSegment !== input.routeSegment || prior.kind !== input.kind || prior.deployment?.environment !== input.deployment?.environment))) {
+        throw new HttpError(409, `기존 ${input.name} 서비스의 이름·주소·환경이 배포 설정과 겹칩니다. 서비스 설정을 확인하세요.`);
+      }
+      if (prior && queryOne("SELECT 1 FROM build_jobs WHERE serviceId=? AND status IN ('queued','running')", prior.id)) {
+        throw new HttpError(409, `${prior.name} 서비스에 대기 또는 실행 중인 배포가 있습니다.`);
+      }
+      return prior;
+    });
+  }
+  function cancelProjectDeploymentSteps(projectDeploymentId: string, error: string) {
+    db.prepare("UPDATE build_jobs SET status='failed',staged=0,error=? WHERE projectDeploymentId=? AND (status='queued' OR staged=1)").run(error, projectDeploymentId);
+  }
+  function insertService(projectId: string, input: ServiceInput) {
+    requireRecord(getProject(projectId));
+    const record = { id: randomUUID(), projectId, ...input, createdAt: new Date().toISOString() };
+    db.prepare('INSERT INTO services(id,projectId,name,kind,language,sourcePath,dockerfile,buildContext,containerPort,routeSegment,healthPath,watchPaths,createdAt,updatedAt,deployment,automaticPort) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(record.id, projectId, input.name, input.kind, input.language, input.sourcePath, input.dockerfile, input.buildContext, input.containerPort || 8000, input.routeSegment, input.healthPath, JSON.stringify(input.watchPaths), record.createdAt, record.createdAt, JSON.stringify(input.deployment ?? {}), input.containerPort ? 0 : 1);
+    event('service.created', record); return formatService(requireRecord(getService(record.id)));
+  }
+  function replaceService(id: string, input: ServiceInput) {
+    const previous = requireRecord(getService(id));
+    if (input.kind !== 'mcp' && db.prepare('SELECT id FROM mcps WHERE serviceId = ?').get(id)) throw new HttpError(409, 'MCP 등록에 사용 중인 서비스는 앱 유형으로 바꿀 수 없습니다.');
+    db.prepare('UPDATE services SET name=?,kind=?,language=?,sourcePath=?,dockerfile=?,buildContext=?,containerPort=?,routeSegment=?,healthPath=?,watchPaths=?,updatedAt=?,deployment=?,automaticPort=? WHERE id=?').run(input.name, input.kind, input.language, input.sourcePath, input.dockerfile, input.buildContext, input.containerPort || previous.containerPort, input.routeSegment, input.healthPath, JSON.stringify(input.watchPaths), new Date().toISOString(), JSON.stringify(input.deployment ?? JSON.parse(previous.deployment)), input.containerPort ? 0 : 1, previous.id);
+    event('service.updated', { id, name: input.name }); return formatService(requireRecord(getService(id)));
+  }
+  function insertBuild(serviceId: string, commitSha: string, promoteJobId?: string, projectDeploymentId: string | null = null,
+    execution?: ComposeExecution): BuildJob {
+    const service = formatService(requireRecord(getService(serviceId)));
+    const project = requireRecord(getProject(service.projectId));
+    if (!project.repository) throw new HttpError(400, '빌드하려면 프로젝트에 Git 저장소를 등록하세요.');
+    const plan = deploymentPlan(project, service);
+    if (execution) plan.execution = execution;
+    if (plan.settings?.environment === 'release' && plan.settings.portableImage && !promoteJobId) {
+      throw new HttpError(400, 'release 배포에는 검증된 test 이미지를 선택하세요.');
+    }
+    if (promoteJobId) {
+      const previous = queryOne<{ commitSha: string; plan: string; evidence: string }>(
+        "SELECT commitSha, plan, evidence FROM build_jobs WHERE id=? AND status='deployed'", promoteJobId);
+      const testPlan = previous?.plan ? JSON.parse(previous.plan) as DeploymentPlan : null;
+      const evidence = previous?.evidence ? JSON.parse(previous.evidence) as BuildEvidence : null;
+      const buildArgs = (item: DeploymentPlan) => item.build.argv.filter((_, i) => i !== item.build.argv.indexOf('--tag') + 1);
+      if (!testPlan || !evidence?.verifiedAt || !/^sha256:[a-f0-9]{64}$/.test(evidence.image) ||
+          previous?.commitSha !== commitSha || testPlan.projectId !== project.id ||
+          testPlan.source.repository !== plan.source.repository || testPlan.source.sourcePath !== plan.source.sourcePath ||
+          plan.settings?.environment !== 'release' || testPlan.settings?.environment !== 'test' ||
+          !plan.settings.portableImage || !testPlan.settings.portableImage ||
+          JSON.stringify(buildArgs(testPlan)) !== JSON.stringify(buildArgs(plan))) {
+        throw new HttpError(400, '동일 프로젝트·커밋·빌드 설정의 검증된 test 이미지를 선택하세요.');
+      }
+      plan.promotion = { jobId: promoteJobId, image: evidence.image };
+    }
+    const source = { repository: plan.source.repository, branch: plan.source.branch, sourcePath: plan.source.sourcePath };
+    const job: BuildJob = { id: randomUUID(), serviceId, commitSha, source, build: plan.build, createdAt: new Date().toISOString(), status: 'queued', active: 0, error: null };
+    const inserted = db.prepare(`
+      INSERT INTO build_jobs(id, serviceId, commitSha, source, build, createdAt, plan, projectDeploymentId) VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT(serviceId, commitSha) WHERE status IN ('queued','running') DO NOTHING
+    `).run(job.id, serviceId, commitSha, JSON.stringify(job.source), JSON.stringify(job.build), job.createdAt, JSON.stringify(plan), projectDeploymentId);
+    if (!inserted.changes) throw new HttpError(409, '같은 서비스와 커밋이 이미 대기열에 있습니다.');
+    event('build.queued', { id: job.id, name: service.name });
+    return job;
+  }
   return {
     getDeploymentDomain,
     setDeploymentDomain(value: unknown) {
@@ -177,7 +259,7 @@ export function createStore(path: string) {
         mcps: queryAll<Omit<McpServer, 'status'>>('SELECT * FROM mcps ORDER BY createdAt DESC, rowid DESC').map(mcp => ({ ...mcp, status: 'unverified' })),
         bindings: queryAll<Binding>('SELECT * FROM bindings ORDER BY createdAt DESC'),
         events: queryAll<Activity>('SELECT * FROM events ORDER BY id DESC LIMIT 30'),
-        buildJobs: queryAll<Omit<BuildJobSummary, 'evidence'> & { evidence: string | null }>("SELECT id, serviceId, commitSha, createdAt, status, active, error, evidence, CASE WHEN active=1 THEN json_extract(release, '$.upstreamPort') END AS hostPort FROM build_jobs ORDER BY rowid").map(withEvidence),
+        buildJobs: queryAll<Omit<BuildJobSummary, 'evidence'> & { evidence: string | null }>("SELECT id, serviceId, commitSha, createdAt, CASE WHEN staged=1 THEN 'running' ELSE status END AS status, active, error, evidence, projectDeploymentId, CASE WHEN active=1 THEN json_extract(release, '$.upstreamPort') END AS hostPort FROM build_jobs ORDER BY rowid").map(withEvidence),
         capabilities: { deployment: false, mcpExecution: false, authentication: false }
       };
     },
@@ -258,45 +340,81 @@ export function createStore(path: string) {
     getProject(id: string) { return requireRecord(getProject(id)); },
     enqueueBuild(serviceId: string, commitSha: string, promoteJobId?: string): BuildJob {
       return transaction(() => {
-        const service = formatService(requireRecord(getService(serviceId)));
-        const project = requireRecord(getProject(service.projectId));
-        if (!project.repository) throw new HttpError(400, '빌드하려면 프로젝트에 Git 저장소를 등록하세요.');
-        const plan = deploymentPlan(project, service);
-        if (plan.settings?.environment === 'release' && plan.settings.portableImage && !promoteJobId) {
-          throw new HttpError(400, 'release 배포에는 검증된 test 이미지를 선택하세요.');
+        const service = requireRecord(getService(serviceId));
+        if (pendingProjectDeployment(service.projectId)) throw new HttpError(409, '이 프로젝트의 배포가 진행 중입니다.');
+        if (queryOne(`SELECT 1 FROM build_jobs WHERE serviceId=? AND active=1
+          AND (json_type(plan, '$.execution.projectNetwork')='object' OR json_type(plan, '$.execution.projectIngress')='object')`, serviceId)) {
+          throw new HttpError(409, '이 서비스는 내부 연결을 사용하는 프로젝트 배포에 속합니다. 프로젝트 배포를 사용하세요.');
         }
-        if (promoteJobId) {
-          const previous = queryOne<{ commitSha: string; plan: string; evidence: string }>(
-            "SELECT commitSha, plan, evidence FROM build_jobs WHERE id=? AND status='deployed'", promoteJobId);
-          const testPlan = previous?.plan ? JSON.parse(previous.plan) as DeploymentPlan : null;
-          const evidence = previous?.evidence ? JSON.parse(previous.evidence) as BuildEvidence : null;
-          const buildArgs = (item: DeploymentPlan) => item.build.argv.filter((_, i) => i !== item.build.argv.indexOf('--tag') + 1);
-          if (!testPlan || !evidence?.verifiedAt || !/^sha256:[a-f0-9]{64}$/.test(evidence.image) ||
-              previous?.commitSha !== commitSha || testPlan.projectId !== project.id ||
-              testPlan.source.repository !== plan.source.repository || testPlan.source.sourcePath !== plan.source.sourcePath ||
-              plan.settings?.environment !== 'release' || testPlan.settings?.environment !== 'test' ||
-              !plan.settings.portableImage || !testPlan.settings.portableImage ||
-              JSON.stringify(buildArgs(testPlan)) !== JSON.stringify(buildArgs(plan))) {
-            throw new HttpError(400, '동일 프로젝트·커밋·빌드 설정의 검증된 test 이미지를 선택하세요.');
+        return insertBuild(serviceId, commitSha, promoteJobId);
+      });
+    },
+    checkProjectDeploymentServices(projectId: string, inputs: ServiceInput[]) {
+      return projectDeploymentServices(projectId, inputs);
+    },
+    testedProjectCommit,
+    projectDeployments(projectId: string): ProjectDeployment[] {
+      requireRecord(getProject(projectId));
+      const groups = db.prepare('SELECT id, environment, commitSha, createdAt, stepCount FROM project_deployments WHERE projectId=? ORDER BY rowid DESC LIMIT 30')
+        .all(projectId) as unknown as (Omit<ProjectDeployment, 'steps' | 'status'> & { stepCount: number })[];
+      return groups.map(({ stepCount, ...group }) => {
+        const rows = db.prepare(`
+          SELECT build_jobs.id AS jobId, services.name, CASE WHEN build_jobs.staged=1 THEN 'running' ELSE build_jobs.status END AS status, build_jobs.error,
+                 json_extract(build_jobs.plan, '$.basePath') AS basePath,
+                 json_extract(build_jobs.plan, '$.execution.projectIngress.address') AS publicAddress
+          FROM build_jobs JOIN services ON services.id=build_jobs.serviceId
+          WHERE build_jobs.projectDeploymentId=? ORDER BY build_jobs.rowid
+        `).all(group.id) as unknown as (Omit<ProjectDeployment['steps'][number], 'address'> & { basePath: string; publicAddress: string | null })[];
+        const domain = getDeploymentDomain();
+        const steps = rows.map(({ basePath, publicAddress, ...step }) => ({ ...step, address: publicAddress ?? ((domain ? 'https://' + domain : '') + basePath + '/') }));
+        const status = steps.length !== stepCount || steps.some(step => step.status === 'failed') ? 'failed'
+          : steps.every(step => step.status === 'deployed') ? 'deployed'
+          : steps.some(step => step.status === 'running' || step.status === 'deployed') ? 'running' : 'queued';
+        return { ...group, steps, status };
+      });
+    },
+    enqueueProjectDeployment(projectId: string, environment: ProjectDeployEnvironment, sha: string,
+      services: ProjectDeploymentService[], managed: Partial<Record<SharedKind, string>>): string {
+      return transaction(() => {
+        if (environment === 'release' && !testedProjectCommit(projectId, sha)) {
+          throw new HttpError(409, '먼저 같은 코드 버전의 프로젝트 테스트 배포를 완료하세요.');
+        }
+        const matches = projectDeploymentServices(projectId, services.map(service => service.input));
+        const id = randomUUID();
+        db.prepare('INSERT INTO project_deployments(id,projectId,environment,commitSha,createdAt,stepCount) VALUES(?,?,?,?,?,?)')
+          .run(id, projectId, environment, sha, new Date().toISOString(), services.length);
+        services.forEach(({ input, resources, execution }, index) => {
+          const prior = matches[index];
+          const existing = prior?.deployment;
+          if (prior && execution?.projectIngress && !queryOne(
+            "SELECT 1 FROM build_jobs WHERE serviceId=? AND json_type(plan, '$.execution.projectIngress')='object' LIMIT 1", prior.id
+          )) throw new HttpError(409, `${prior.name} 이름이 기존 서비스에 사용되고 있습니다.`);
+          if (input.deployment?.environment !== environment) throw new HttpError(400, '서비스의 배포 환경이 프로젝트 배포 환경과 다릅니다.');
+          const refs = { postgres: existing?.databaseRef, minio: existing?.storageRef, redis: existing?.redisRef };
+          for (const kind of resources) {
+            refs[kind] ||= managed[kind];
+            if (!refs[kind]) throw new HttpError(409, '데이터 연결이 바뀌었습니다. 프로젝트 배포를 다시 시도하세요.');
           }
-          plan.promotion = { jobId: promoteJobId, image: evidence.image };
-        }
-        const source = { repository: plan.source.repository, branch: plan.source.branch, sourcePath: plan.source.sourcePath };
-        const job: BuildJob = { id: randomUUID(), serviceId, commitSha, source, build: plan.build, createdAt: new Date().toISOString(), status: 'queued', active: 0, error: null };
-        const inserted = db.prepare(`
-          INSERT INTO build_jobs(id, serviceId, commitSha, source, build, createdAt, plan) VALUES (?,?,?,?,?,?,?)
-          ON CONFLICT(serviceId, commitSha) WHERE status IN ('queued','running') DO NOTHING
-        `).run(job.id, serviceId, commitSha, JSON.stringify(job.source), JSON.stringify(job.build), job.createdAt, JSON.stringify(plan));
-        if (!inserted.changes) throw new HttpError(409, '같은 서비스와 커밋이 이미 대기열에 있습니다.');
-        event('build.queued', { id: job.id, name: service.name });
-        return job;
+          const serveAtRoot = input.deployment.serveAtRoot ?? existing?.serveAtRoot;
+          const configured = { ...input, deployment: { ...input.deployment, ...(serveAtRoot ? { serveAtRoot } : {}),
+            databaseRef: refs.postgres ?? '',
+            storageRef: refs.minio, redisRef: refs.redis } };
+          const service = prior ? replaceService(prior.id, configured) : insertService(projectId, configured);
+          insertBuild(service.id, sha, undefined, id, execution);
+        });
+        return id;
       });
     },
     cancelBuild(id: string): void {
       transaction(() => {
-        const job = requireRecord(queryOne<{ name: string; status: string }>('SELECT services.name, build_jobs.status FROM build_jobs JOIN services ON services.id = build_jobs.serviceId WHERE build_jobs.id = ?', id));
+        const job = requireRecord(queryOne<{ name: string; status: string; projectDeploymentId: string | null }>('SELECT services.name, build_jobs.status, build_jobs.projectDeploymentId FROM build_jobs JOIN services ON services.id = build_jobs.serviceId WHERE build_jobs.id = ?', id));
         if (job.status !== 'queued') throw new HttpError(409, '대기 중인 작업만 취소할 수 있습니다.');
-        db.prepare('DELETE FROM build_jobs WHERE id = ?').run(id);
+        if (job.projectDeploymentId) {
+          if (queryOne("SELECT 1 FROM build_jobs WHERE projectDeploymentId=? AND (status='running' OR staged=1)", job.projectDeploymentId)) {
+            throw new HttpError(409, '이 프로젝트의 배포 단계가 실행 중입니다.');
+          }
+          cancelProjectDeploymentSteps(job.projectDeploymentId, '프로젝트 배포가 취소되어 실행하지 않았습니다.');
+        } else db.prepare('DELETE FROM build_jobs WHERE id = ?').run(id);
         event('build.cancelled', { id, name: job.name });
       });
     },
@@ -333,6 +451,23 @@ export function createStore(path: string) {
       const row = queryOne<{ release: string | null }>("SELECT release FROM build_jobs WHERE id=? AND status='running'", id);
       return row?.release ? JSON.parse(row.release) as Release : undefined;
     },
+    requireBuildForLogs(id: string): void {
+      const job = requireRecord(queryOne<{ status: BuildJobSummary['status'] }>('SELECT status FROM build_jobs WHERE id=?', id));
+      if (job.status === 'queued') throw new HttpError(409, '대기 중인 배포에는 아직 앱 로그가 없습니다.');
+    },
+    projectDeploymentForBuild(id: string): string | null | undefined {
+      return queryOne<{ projectDeploymentId: string | null }>('SELECT projectDeploymentId FROM build_jobs WHERE id=?', id)?.projectDeploymentId;
+    },
+    hasQueuedProjectSteps(id: string): boolean {
+      return Boolean(queryOne("SELECT 1 FROM build_jobs WHERE projectDeploymentId=? AND status='queued'", id));
+    },
+    stagedProjectReleases(id: string): (Release & { serviceId: string; name: string })[] {
+      return (db.prepare(`
+        SELECT build_jobs.release, build_jobs.serviceId, services.name
+        FROM build_jobs JOIN services ON services.id=build_jobs.serviceId
+        WHERE projectDeploymentId=? AND staged=1 ORDER BY build_jobs.rowid`).all(id) as { release: string; serviceId: string; name: string }[])
+        .map(row => ({ ...JSON.parse(row.release) as Release, serviceId: row.serviceId, name: row.name }));
+    },
     activeReleases(): (Release & { serviceId: string })[] {
       return queryAll<{ release: string; serviceId: string }>('SELECT release,serviceId FROM build_jobs WHERE active=1 ORDER BY serviceId')
         .map(row => ({ ...JSON.parse(row.release) as Release, serviceId: row.serviceId }));
@@ -349,32 +484,43 @@ export function createStore(path: string) {
     },
     finishBuild(id: string, result: { release: Release } | { error: string }): void {
       transaction(() => {
-        const job = requireRecord(queryOne<{ serviceId: string; name: string }>(`
-          SELECT build_jobs.serviceId, services.name FROM build_jobs JOIN services
+        const job = requireRecord(queryOne<{ serviceId: string; name: string; projectDeploymentId: string | null }>(`
+          SELECT build_jobs.serviceId, services.name, build_jobs.projectDeploymentId FROM build_jobs JOIN services
           ON services.id=build_jobs.serviceId WHERE build_jobs.id=? AND build_jobs.status='running'
         `, id));
         if ('release' in result) {
+          if (job.projectDeploymentId && queryOne("SELECT 1 FROM build_jobs WHERE projectDeploymentId=? AND status='queued'", job.projectDeploymentId)) {
+            db.prepare("UPDATE build_jobs SET status='deployed',release=?,staged=1 WHERE id=?").run(JSON.stringify(result.release), id);
+            return;
+          }
+          if (job.projectDeploymentId) {
+            const staged = db.prepare('SELECT id, serviceId FROM build_jobs WHERE projectDeploymentId=? AND staged=1')
+              .all(job.projectDeploymentId) as { id: string; serviceId: string }[];
+            const group = requireRecord(queryOne<{ stepCount: number }>('SELECT stepCount FROM project_deployments WHERE id=?', job.projectDeploymentId));
+            if (staged.length + 1 !== group.stepCount) throw new Error('프로젝트의 배포 단계가 모두 준비되지 않았습니다.');
+            for (const step of staged) {
+              db.prepare('UPDATE build_jobs SET active=0 WHERE serviceId=? AND active=1').run(step.serviceId);
+              db.prepare('UPDATE build_jobs SET staged=0,active=1 WHERE id=?').run(step.id);
+            }
+          }
           db.prepare('UPDATE build_jobs SET active=0 WHERE serviceId=? AND active=1').run(job.serviceId);
           db.prepare("UPDATE build_jobs SET status='deployed',release=?,active=1 WHERE id=?").run(JSON.stringify(result.release), id);
           event('build.deployed', { id, name: job.name });
         } else {
           db.prepare("UPDATE build_jobs SET status='failed',error=? WHERE id=?").run(result.error, id);
+          if (job.projectDeploymentId) cancelProjectDeploymentSteps(job.projectDeploymentId, `${job.name} 배포가 실패해 실행하지 않았습니다.`);
           event('build.failed', { id, name: job.name });
         }
       });
     },
-    createService(projectId: string, input: ServiceInput) { return transaction(() => {
-      requireRecord(getProject(projectId));
-      const record = { id: randomUUID(), projectId, ...input, createdAt: new Date().toISOString() };
-      db.prepare('INSERT INTO services(id,projectId,name,kind,language,sourcePath,dockerfile,buildContext,containerPort,routeSegment,healthPath,watchPaths,createdAt,updatedAt,deployment,automaticPort) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(record.id, projectId, input.name, input.kind, input.language, input.sourcePath, input.dockerfile, input.buildContext, input.containerPort || 8000, input.routeSegment, input.healthPath, JSON.stringify(input.watchPaths), record.createdAt, record.createdAt, JSON.stringify(input.deployment ?? {}), input.containerPort ? 0 : 1);
-      event('service.created', record); return formatService(requireRecord(getService(record.id)));
-    }); },
-    updateService(id: string, input: ServiceInput) { return transaction(() => {
-      const previous = requireRecord(getService(id));
-      if (input.kind !== 'mcp' && db.prepare('SELECT id FROM mcps WHERE serviceId = ?').get(id)) throw new HttpError(409, 'MCP 등록에 사용 중인 서비스는 앱 유형으로 바꿀 수 없습니다.');
-      db.prepare('UPDATE services SET name=?,kind=?,language=?,sourcePath=?,dockerfile=?,buildContext=?,containerPort=?,routeSegment=?,healthPath=?,watchPaths=?,updatedAt=?,deployment=?,automaticPort=? WHERE id=?').run(input.name, input.kind, input.language, input.sourcePath, input.dockerfile, input.buildContext, input.containerPort || previous.containerPort, input.routeSegment, input.healthPath, JSON.stringify(input.watchPaths), new Date().toISOString(), JSON.stringify(input.deployment ?? JSON.parse(previous.deployment)), input.containerPort ? 0 : 1, previous.id);
-      event('service.updated', { id, name: input.name }); return formatService(requireRecord(getService(id)));
-    }); },
+    createService(projectId: string, input: ServiceInput) { return transaction(() => insertService(projectId, input)); },
+    updateService(id: string, input: ServiceInput) {
+      return transaction(() => {
+        const current = requireRecord(getService(id));
+        if (pendingProjectDeployment(current.projectId)) throw new HttpError(409, '이 프로젝트의 배포가 진행 중입니다.');
+        return replaceService(id, input);
+      });
+    },
     bind(projectId: string, input: BindingInput) { return transaction(() => {
       const project = requireRecord(getProject(projectId));
       const mcp = requireRecord(getMcp(input.mcpId));
@@ -392,7 +538,8 @@ export function createStore(path: string) {
       if (type === 'services' || type === 'projects') {
         const scope = type === 'services' ? 'services.id' : 'services.projectId';
         const live = queryOne(`SELECT build_jobs.id FROM build_jobs JOIN services ON services.id=build_jobs.serviceId
-          WHERE ${scope}=? AND (build_jobs.active=1 OR build_jobs.status='running')`, id);
+          WHERE ${scope}=? AND (build_jobs.active=1 OR build_jobs.status='running'
+            OR build_jobs.staged=1 OR (build_jobs.projectDeploymentId IS NOT NULL AND build_jobs.status='queued'))`, id);
         if (live) throw new HttpError(409, '실행 중인 배포 또는 활성 서비스 경로가 있습니다.');
       }
       db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);

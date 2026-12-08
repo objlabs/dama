@@ -2,6 +2,38 @@
 
 Dama의 서비스 화면에서 배포 계획을 열고 프로젝트 브랜치의 최근 커밋 중 하나를 선택해 작업을 등록한다. 최신 커밋이 기본으로 선택되며, 작업에는 선택한 커밋의 전체 SHA가 저장된다. 같은 SQLite 파일을 사용하는 워커가 등록 순서대로 작업을 가져온다. 실행은 서버당 한 작업으로 제한된다. 배포 결과와 활성 버전은 서비스 화면의 **배포 작업**에서 새로고침해 확인할 수 있다.
 
+## 프로젝트를 한 번에 배포
+
+저장소를 연결하고 프로젝트 카드에서 **프로젝트 배포**를 연다. 개발과 테스트는 선택한 브랜치의 최신 커밋을 사용한다. 운영은 가장 최근에 완료된 테스트 배포의 커밋을 운영 주소로 다시 빌드한다. 미리보기에서 적용할 코드 버전과 접속 주소를 확인할 수 있다.
+
+배포 상태의 서비스 옆에서 **로그 보기**를 열 수 있다. **시작 로그**는 컨테이너가 최근 시작된 뒤 첫 1분을 보여 준다. **최근 로그**에서는 마지막 200줄을 확인할 수 있다. **서비스 → 배포 작업**에서도 같은 로그를 볼 수 있다.
+
+Dama는 저장소 루트의 Compose 파일에서 저장소 내부의 Docker 빌드, 실행 명령과 `depends_on` 순서를 읽는다. Compose 파일이 없으면 루트 Dockerfile, 지원하는 npm 시작 스크립트 또는 Python Procfile을 사용한다. 기존 Dama 전용 설정 파일이 있는 저장소도 사용할 수 있다.
+
+```yaml
+services:
+  postgres:
+    image: postgres:17-alpine
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    environment:
+      DATABASE_URL:
+    depends_on: [postgres]
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    depends_on: [api]
+```
+
+- `depends_on`이나 Dama가 지원하는 환경 변수 이름으로 PostgreSQL, MinIO, Redis 연결을 알아낸다. 같은 환경에서 이미 연결한 자원이 있으면 재사용한다. 새 관리형 자원에는 Dama가 별도 자격 증명을 발급한다. Git에 적힌 관리형 자원 접속값은 배포 시 Dama의 접속값으로 바뀐다.
+- HTTP 앱끼리 `depends_on`으로 연결되어 있으면 Dama가 프로젝트와 환경별 Docker 네트워크를 만든다. HTTP 의존 서비스가 하나이고 `API_INTERNAL_URL`을 따로 지정하지 않으면, 앞 단계에서 준비한 컨테이너 주소와 실제 내부 포트를 웹에 전달한다. 연결된 앱은 프로젝트 배포로 갱신한다.
+- 앱과 같은 Dockerfile을 쓰는 PostgreSQL 초기화 작업은 `service_completed_successfully` 의존성으로 연결할 수 있다. 마이그레이션은 별도 계정으로 실행한다. 운영 마이그레이션은 기존 앱과 호환되어야 한다.
+- 앱의 내부 포트와 상태 확인은 기존 배포 워커가 검사한다. 모든 서비스가 준비된 뒤 주소를 한 번에 전환한다. 준비 실패 시 기존 주소를 유지한다.
+- Compose 가져오기는 HTTP 앱과 관리형 데이터 서비스에 적용한다. 외부 환경 변수 치환, 호스트 폴더 연결, 외부 Compose 파일, 임의의 이미지 전용 서비스는 자동 배포에서 오류로 표시한다.
+
 ## 기존 Nginx 연결
 
 아래 경로는 예시다. 사용자가 선택한 도메인(예시 `apps.example.com`)의 HTTPS 서버 블록에 Dama 전용 파일을 include한다. 다른 가상 호스트와 와일드카드 인증서 설정은 기존 Nginx에서 관리한다.

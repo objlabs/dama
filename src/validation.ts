@@ -102,13 +102,15 @@ function serviceDeployment(value: unknown): ServiceDeployment {
   const verification = imageCommand(item.verification, 'test 검증 명령');
   if (migration.length && !ref) fail('마이그레이션에 사용할 DB 연결을 지정하세요.');
   if (item.portableImage !== undefined && typeof item.portableImage !== 'boolean') fail('이미지 재사용 설정을 확인하세요.');
+  if (item.serveAtRoot !== undefined && typeof item.serveAtRoot !== 'boolean') fail('루트 경로 배포 설정을 확인하세요.');
   return {
     portClass: choice(item.portClass, ['web', 'api'], '포트 유형'),
     environment: choice(item.environment, ['dev', 'test', 'release'], '배포 환경'),
     databaseRef: ref,
     ...(item.storageRef ? { storageRef: databaseRef(item.storageRef) } : {}),
     ...(item.redisRef ? { redisRef: databaseRef(item.redisRef) } : {}),
-    migration, verification, portableImage: item.portableImage === true
+    migration, verification, portableImage: item.portableImage === true,
+    ...(item.serveAtRoot === true ? { serveAtRoot: true } : {})
   };
 }
 

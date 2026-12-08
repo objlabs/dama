@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-export const schemaVersion = 12;
+export const schemaVersion = 13;
 
 export function migrateDatabase(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE');
@@ -124,6 +124,20 @@ export function migrateDatabase(db: DatabaseSync): void {
         db.exec('ALTER TABLE services ADD COLUMN automaticPort INTEGER NOT NULL DEFAULT 0 CHECK(automaticPort IN (0,1))');
       }
     }
+    if (version < 13) db.exec(`
+      CREATE TABLE IF NOT EXISTS project_deployments (
+        id TEXT PRIMARY KEY,
+        projectId TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        environment TEXT NOT NULL CHECK(environment IN ('dev','test','release')),
+        commitSha TEXT NOT NULL,
+        createdAt TEXT NOT NULL,
+        stepCount INTEGER NOT NULL CHECK(stepCount > 0)
+      );
+      CREATE INDEX IF NOT EXISTS project_deployments_project ON project_deployments(projectId);
+      ALTER TABLE build_jobs ADD COLUMN projectDeploymentId TEXT REFERENCES project_deployments(id) ON DELETE CASCADE;
+      ALTER TABLE build_jobs ADD COLUMN staged INTEGER NOT NULL DEFAULT 0 CHECK(staged IN (0,1));
+      CREATE INDEX build_project_deployment ON build_jobs(projectDeploymentId);
+    `);
     db.exec(`PRAGMA user_version = ${schemaVersion}`);
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }

@@ -15,6 +15,22 @@
 .deployment-guide dt{font-weight:600}
 .deployment-guide dd{margin:0;overflow-wrap:anywhere}
 .deployment-guide dd ul{margin:0}
+.deployment-fields{min-width:0;margin:0 0 16px;padding:12px 14px 0;border:1px solid var(--line);border-radius:7px}
+.deployment-fields legend{padding:0 5px;color:#35462c;font-size:13px;font-weight:600}
+.deployment-field-help{margin:0 0 14px;color:#526446;font-size:12px;line-height:1.55;overflow-wrap:anywhere}
+.deployment-fields label:has(+ .deployment-field-help){margin-bottom:5px}
+.deployment-fields .field-row{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:420px){.deployment-fields .field-row{grid-template-columns:minmax(0,1fr);gap:0}}
+#project-deploy-dialog{width:min(640px,calc(100% - 30px));max-height:90vh;overflow:auto}
+.project-deploy-actions{display:flex;flex-wrap:wrap;gap:8px}
+.card-bottom:has([data-project-deploy]){flex-wrap:wrap;gap:6px}
+#project-deploy-dialog ol{padding-left:24px}
+#project-deploy-dialog li+li{margin-top:5px}
+#project-deploy-dialog a{text-decoration:underline;text-underline-offset:2px}
+#project-deploy-message{color:#526446}
+#deployment-log-dialog{width:min(780px,calc(100% - 30px));max-height:90vh;overflow:auto}
+#deployment-log-dialog [aria-pressed=true]{background:#dce8d7;border-color:#809879}
+#deployment-log-output{min-height:9rem;max-height:56vh;overflow:auto;margin:0;padding:14px;background:#f2f5ef;border-radius:7px;font:12px/1.65 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
 .plan-details{margin:16px 0 0}
 .git-actions,.card-bottom{flex-wrap:wrap;gap:8px}
 .git-actions{display:flex;align-items:center}

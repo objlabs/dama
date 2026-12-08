@@ -324,7 +324,11 @@ install -d -o dama -g dama -m 0755 /etc/nginx/dama
 if [[ ! -e /etc/nginx/dama/routes.conf ]]; then
     install -o dama -g dama -m 0644 /dev/null /etc/nginx/dama/routes.conf
 fi
+if [[ ! -e /etc/nginx/dama/service-upstreams.conf ]]; then
+    install -o dama -g dama -m 0644 /dev/null /etc/nginx/dama/service-upstreams.conf
+fi
 runuser -u dama -- test -w /etc/nginx/dama/routes.conf
+runuser -u dama -- test -w /etc/nginx/dama/service-upstreams.conf
 cat "$templates/dama.env.example" > "$scratch/dama.env"
 printf 'DAMA_DEPLOYMENT_DOMAIN=%s\nDAMA_NGINX_PROBE=https://%s\n' "$host" "$host" >> "$scratch/dama.env"
 install_config 0644 "$scratch/dama.env" /etc/dama/dama.env

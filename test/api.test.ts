@@ -1,6 +1,6 @@
 import type { TestContext } from 'node:test';
 import type { AddressInfo } from 'node:net';
-import type { ProjectInput, ProjectView, McpServer, ServiceInput, Service, Snapshot, DeploymentPlan, BuildJob, GitCommit } from '../src/types.js';
+import type { ProjectInput, ProjectView, McpServer, ServiceInput, Service, Snapshot, DeploymentPlan, BuildJob, GitCommit, DeploymentLogs } from '../src/types.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -29,6 +29,59 @@ async function setup(t: TestContext) {
 }
 const project: ProjectInput = { name: 'website', kind: 'app', repository: 'https://github.com/example/app', branch: 'main', domain: 'app.example.com' };
 const mcp = { name: 'logs', source: 'external', transport: 'streamable-http', endpoint: 'https://mcp.example.com/mcp', credentialRef: 'env:LOG_TOKEN' };
+
+test('deployment logs open only the selected job and support startup, recent and unavailable containers', { skip: process.platform === 'win32' }, async t => {
+  const { store, api, base, dir } = await setup(t);
+  const p = store.createProject(project);
+  const service = store.createService(p.id, {
+    name: 'api-test', kind: 'app', language: 'typescript', sourcePath: '.', dockerfile: 'Dockerfile',
+    buildContext: '.', containerPort: 4000, routeSegment: 'api-test', healthPath: '/health', watchPaths: []
+  });
+  const job = store.enqueueBuild(service.id, 'a'.repeat(40));
+  const unknown = '/api/build-jobs/' + 'a'.repeat(36) + '/logs';
+  const path = '/api/build-jobs/' + job.id + '/logs';
+  assert.equal((await api(unknown)).status, 404);
+  assert.equal((await api(path)).status, 409);
+  assert.equal((await api(path + '?view=other')).status, 400);
+  store.claimBuild();
+
+  const priorPath = process.env.PATH;
+  process.env.PATH = dir + ':' + priorPath;
+  t.after(() => { if (priorPath === undefined) delete process.env.PATH; else process.env.PATH = priorPath; });
+  const docker = join(dir, 'docker');
+  const container = 'b'.repeat(64);
+  await writeFile(docker, `#!/bin/sh
+case "$1 $2" in
+  'container ls')
+    [ "$8" = 'name=^/dama-release-${job.id}$' ] || exit 5
+    shift 9
+    [ "$1" = 'label=team.objlabs.dama.deployment=${job.id}' ] || exit 5
+    printf '%s\\n' '${container}' ;;
+  'container inspect') [ "$5" = '${container}' ] || exit 6
+    printf '%s\\n' '2026-12-06T02:00:00.000000000Z' ;;
+  'logs --timestamps') case "$3" in
+    --since) [ "$4" = '2026-12-06T02:00:00.000000000Z' ] &&
+             [ "$6" = '2026-12-06T02:01:00.000Z' ] &&
+             [ "$7" = '${container}' ] || exit 7
+             printf '%s\\n' 'fixture setup log <script>test</script>' ;;
+    --tail) [ "$4" = 200 ] && [ "$5" = '${container}' ] || exit 7
+            printf '%s\\n' 'fixture application error' >&2 ;;
+  esac ;;
+  *) exit 8 ;;
+esac
+`, { mode: 0o700 });
+
+  const logs = await api<DeploymentLogs>(path);
+  assert.equal(logs.status, 200);
+  assert.deepEqual(logs.body, { output: 'fixture setup log <script>test</script>\n', truncated: false });
+  assert.match((await api<DeploymentLogs>(path + '?view=recent')).body.output, /fixture application error/);
+  const crossOrigin = await fetch(base + path, { headers: { Origin: 'https://other.example' } });
+  assert.equal(crossOrigin.status, 403);
+  await writeFile(docker, '#!/bin/sh\nexit 0\n');
+  const gone = await api<{ error: string }>(path);
+  assert.equal(gone.status, 404);
+  assert.match(gone.body.error, /시작되지 않았거나 이미 정리/);
+});
 
 test('register projects and MCPs, bind, audit, reject duplicates, cascade connections', async t => {
   const { api } = await setup(t);
