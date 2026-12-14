@@ -1,0 +1,43 @@
+#!/bin/bash
+source "$(dirname "$0")/upgrade.sh" || exit 1
+account=$(/usr/bin/stat -f '%Su' /dev/console)
+[[ "$account" != root && "$account" != loginwindow && -n "$account" ]] || {
+    echo 'Sign in to the Mac account that should own Dama and run the installer.' >&2; exit 1;
+}
+user_home=$(/usr/bin/dscl . -read "/Users/$account" NFSHomeDirectory | /usr/bin/sed 's/^NFSHomeDirectory: //')
+[[ "$user_home" == /* && -d "$user_home" ]] || exit 1
+if [[ -f "$plist" ]]; then
+    existing=$(/usr/libexec/PlistBuddy -c 'Print :UserName' "$plist")
+    [[ "$account" == "$existing" ]] || { echo 'Update Dama from the account that originally installed it.' >&2; exit 1; }
+fi
+[[ ! -L "$app" && ! -L "$plist" ]]
+if [[ -f "$plist" ]]; then [[ -d "$app" ]]; fi
+backup=$(/usr/bin/mktemp -d /var/db/dama-upgrade.XXXXXX)
+echo "Dama backup: $backup"
+mkdir "$hold"
+cancel() {
+    restart_previous
+    rm -f "$hold/backup"
+    rmdir "$hold"
+}
+trap cancel EXIT
+printf '%s\n' "$backup" > "$hold/backup"
+printf '%s\n' "$account" > "$backup/account"
+printf '%s\n' "$user_home" > "$backup/home"
+if [[ -d "$app" ]]; then /usr/bin/ditto "$app" "$backup/Dama.app"; fi
+if [[ -f "$plist" ]]; then cp -p "$plist" "$backup/service.plist"; fi
+if loaded; then
+    touch "$backup/running"
+    stop_service
+fi
+data="$user_home/Library/Application Support/Dama/data"
+for name in "${files[@]}"; do
+    as_owner /bin/bash -c '
+        [[ ! -L "$1" ]] || exit 1
+        if [[ -e "$1" ]]; then [[ -f "$1" ]] && /bin/cat "$1"; else exit 42; fi
+    ' bash "$data/$name" > "$backup/$name" || {
+        [[ $? == 42 ]] || exit 1
+        rm "$backup/$name"
+    }
+done
+trap - EXIT

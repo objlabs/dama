@@ -95,7 +95,7 @@ sudo systemctl start dama-worker.service
 sudo journalctl -u dama-worker.service -b -n 30 --no-pager
 ```
 
-관리 API가 `ok: true`를 반환하고 워커 로그에 `기존 배포 확인 완료`가 표시되는지 확인한다. 관리 화면은 VM의 `127.0.0.1:3100`에서 듣고 Windows에서는 SSH 포트 포워딩으로 접속할 수 있다. 운영 트래픽을 전환하기 전에 테스트 앱을 하나 배포하고 Nginx 경유 주소에서 응답을 확인한다.
+관리 API가 `ok: true`를 반환하고 `sudo bash scripts/start-wsl-services.sh --worker-ready`가 성공하는지 확인한다. 관리 화면은 VM의 `127.0.0.1:3100`에서 듣고 Windows에서는 SSH 포트 포워딩으로 접속할 수 있다. 운영 트래픽을 전환하기 전에 테스트 앱을 하나 배포하고 Nginx 경유 주소에서 응답을 확인한다.
 
 ## 인증서 자동 갱신
 

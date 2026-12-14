@@ -13,12 +13,25 @@ if [[ "${1:-}" == --domain ]]; then
     deployment_domain
     exit
 fi
+worker_ready() {
+    local invocation
+    systemctl is-active --quiet dama-worker.service || return 1
+    invocation=$(systemctl show -p InvocationID --value dama-worker.service) || return 1
+    local ready=/var/lib/dama/dama.sqlite.worker-ready
+    [[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != 00000000000000000000000000000000 &&
+        -f "$ready" && ! -L "$ready" && "$(<"$ready")" == "$invocation" ]] &&
+        [[ "$(systemctl show -p InvocationID --value dama-worker.service)" == "$invocation" ]]
+}
+if [[ "${1:-}" == --worker-ready ]]; then
+    worker_ready
+    exit
+fi
 if [[ "${1:-}" == --check ]]; then
     domain=$(deployment_domain)
-    systemctl is-active --quiet docker.service dama.service nginx.service dama-worker.service
-    invocation=$(systemctl show -p InvocationID --value dama-worker.service)
-    [[ -n "$invocation" && "$invocation" != 00000000000000000000000000000000 ]]
-    journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" | grep -F '기존 배포 확인 완료' >/dev/null
+    for unit in docker.service dama.service nginx.service; do
+        systemctl is-active --quiet "$unit"
+    done
+    worker_ready
     curl -fsS --max-time 5 http://127.0.0.1:3100/api/health >/dev/null
     [[ "$(curl -fsS --max-time 10 --resolve "$domain:443:127.0.0.1" "https://$domain/_dama/ready")" == dama-nginx-ready ]]
     exit
@@ -30,6 +43,7 @@ for ((attempt=0; attempt<60; attempt++)); do
     fi
     sleep 2
 done
+systemctl is-active --quiet docker.service
 systemctl start dama.service
 systemctl start nginx.service
 systemctl start dama-worker.service

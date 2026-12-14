@@ -1,6 +1,7 @@
-import type { Snapshot, DeploymentPlan, Language, GitAuthSummary, GitCommit, DeployEnvironment, SharedKind, SharedResource, ForgejoStatus, ForgejoRepository, NginxState, ProjectDeployEnvironment, ProjectDeployment, ProjectDeploymentPreview, ProjectView, DeploymentLogs, DeploymentLogView, InstallerAsset, InstallerRelease } from '../src/types.js';
+import type { GitAccount, Snapshot, DeploymentPlan, Language, GitAuthSummary, GitCommit, DeployEnvironment, SharedKind, SharedResource, ForgejoStatus, ForgejoRepository, NginxState, ProjectDeployEnvironment, ProjectDeployment, ProjectDeploymentPreview, ProjectView, DeploymentLogs, DeploymentLogView, InstallerAsset, InstallerRelease } from '../src/types.js';
 type EditorType = 'project' | 'service' | 'mcp' | 'binding' | 'git-auth';
-type View = 'overview' | 'projects' | 'services' | 'mcps' | 'connections' | 'activity' | 'shared';
+type View = 'overview' | 'projects' | 'services' | 'mcps' | 'connections' | 'activity' | 'shared' | 'settings';
+let refreshVersion = 0;
 let state: Snapshot = { deploymentDomain: { domain: '', editable: true }, projects: [], services: [], mcps: [], bindings: [], events: [], buildJobs: [], capabilities: { deployment: false, mcpExecution: false, authentication: false } };
 let view: View = 'overview';
 let editorType: EditorType = 'project';
@@ -39,15 +40,16 @@ function isEditorType(value: string): value is EditorType { return ['project', '
 const escape = (value: unknown): string => String(value ?? '').replace(/[&<>"']/g, char => (({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' } as Record<string, string>)[char]));
 const serviceDisplayName = (name?: string): string => name === 'dama-domain-web' ? '커스텀 도메인 웹 · 자동 배포' : name ?? '';
 const titles = {
-  overview: ['개요', '운영 공간을 한눈에.', '프로젝트와 MCP를 모으고, 필요한 곳에 연결하세요.'],
-  projects: ['프로젝트', '아이디어가 실행되는 곳.', '웹 앱, API, MCP 서버를 하나의 목록에서 관리하세요.'],
-  shared: ['공용 환경', '공용 환경', '환경별 공용 인스턴스를 켜고 프로젝트에 필요한 자원을 준비하세요.'],
+  overview: ['대시보드', '운영 현황', '프로젝트별 최근 배포와 서비스 상태를 확인하세요.'],
+  settings: ['설정', '워크스페이스 설정', 'Git 계정과 저장 공간을 관리하세요.'],
+  projects: ['프로젝트', '프로젝트', '웹 앱, API, MCP 서버를 하나의 목록에서 관리하세요.'],
+  shared: ['인프라', '인프라', '환경별 공용 인스턴스를 켜고 프로젝트에 필요한 자원을 준비하세요.'],
   services: ['서비스', '언어는 달라도, 운영은 한곳에서.', '모노레포의 Python · Rust · TypeScript 서비스를 독립적으로 설정하세요.'],
   mcps: ['MCP 레지스트리', '도구를 한곳에 모으세요.', '직접 배포한 MCP와 외부 MCP의 연결 정보를 관리하세요.'],
   connections: ['연결 관리', '필요한 도구를, 필요한 곳에.', '프로젝트가 사용할 MCP와 향후 실행 정책을 지정하세요.'],
   activity: ['활동 기록', '변경의 흐름을 확인하세요.', '프로젝트와 MCP의 등록·삭제·연결 이력입니다.']
 };
-const actionNames: Record<string, string> = { 'project.created': '프로젝트 등록', 'project.git_auth_saved': 'Git 인증 저장', 'project.git_auth_deleted': 'Git 인증 해제', 'shared_resource.created': '공용 자원 생성', 'service.created': '서비스 등록', 'service.updated': '서비스 수정', 'services.deleted': '서비스 삭제', 'build.queued': '빌드 작업 등록', 'build.cancelled': '빌드 작업 취소', 'build.deployed': '배포 완료', 'build.failed': '배포 실패', 'mcp.created': 'MCP 등록', 'binding.created': 'MCP 연결', 'projects.deleted': '프로젝트 삭제', 'mcps.deleted': 'MCP 삭제', 'bindings.deleted': '연결 해제' };
+const actionNames: Record<string, string> = { 'project.variables_changed': '환경 변수 변경', 'storage.cleanup': '저장 공간 정리', 'rollback.queued': '이미지 복구 요청', 'health.ok': '서비스 정상', 'health.failed': '서비스 응답 오류', 'health.unknown': '서비스 확인 불가', 'git.account_saved': 'Git 계정 저장', 'git.account_deleted': 'Git 계정 삭제', 'project.repository_changed': '저장소 변경', 'project.created': '프로젝트 등록', 'project.git_auth_saved': 'Git 인증 저장', 'project.git_auth_deleted': 'Git 인증 해제', 'shared_resource.created': '공용 자원 생성', 'service.created': '서비스 등록', 'service.updated': '서비스 수정', 'services.deleted': '서비스 삭제', 'build.queued': '빌드 작업 등록', 'build.cancelled': '빌드 작업 취소', 'build.deployed': '배포 완료', 'build.failed': '배포 실패', 'mcp.created': 'MCP 등록', 'binding.created': 'MCP 연결', 'projects.deleted': '프로젝트 삭제', 'mcps.deleted': 'MCP 삭제', 'bindings.deleted': '연결 해제' };
 async function request<T = unknown>(path: string, method = 'GET', data?: unknown): Promise<T> {
   const binary = data instanceof Blob;
   const contentType = binary ? 'application/octet-stream' : 'application/json';
@@ -59,35 +61,122 @@ async function request<T = unknown>(path: string, method = 'GET', data?: unknown
 }
 function showError(error: unknown) { $('#error').textContent = errorMessage(error); $('#error').hidden = false; }
 async function refresh() {
-  state = await request<Snapshot>('/api/state');
+  const version = ++refreshVersion;
+  const next = await request<Snapshot>('/api/state');
+  if (version !== refreshVersion) return;
+  state = next;
   $('#error').hidden = true;
   render();
 }
 function empty(icon: string, title: string, copy: string, type: EditorType | '', label: string): string {
   return `<div class="empty"><span class="empty-icon">${icon}</span><h3>${title}</h3><p>${copy}</p>${type ? `<button class="button secondary" data-open="${type}">${label}</button>` : ''}</div>`;
 }
-function projectCards() {
-  if (!state.projects.length) return empty('▦', '첫 프로젝트를 등록하세요', '운영 중인 앱이나 MCP 서버의 정보를 모아보세요.', 'project', '프로젝트 추가');
-  return `<div class="card-grid">${state.projects.map(p => `<article class="project-card"><div class="card-top"><span class="app-icon">${p.kind === 'mcp' ? '⌘' : '▦'}</span><span class="badge neutral">${state.buildJobs.some(job => job.active && state.services.some(service => service.id === job.serviceId && service.projectId === p.id)) ? '활성 배포 있음' : '미배포'}</span></div><h3>${escape(p.name)}</h3><p class="domain">${escape(p.domain || '커스텀 도메인 미설정')}</p><p class="default-address">기본 주소 · 배포 예정<small>${escape(p.defaultUrl || '기본 배포 도메인 미설정')}</small></p><div class="project-meta"><span>${p.kind === 'mcp' ? 'MCP 서버' : '애플리케이션'}</span><span>⑂ ${escape(p.branch)}</span></div><div class="card-bottom"><span>서비스 ${state.services.filter(item => item.projectId === p.id).length}개</span>${p.repository ? `<button class="button primary small" data-project-deploy="${p.id}">프로젝트 배포</button><button class="text-button" data-open="git-auth" data-project="${p.id}">Git 인증${p.gitAuth ? ' ✓' : ''}</button>` : ''}<button class="text-button" data-project-installers="${p.id}">설치형 버전</button><button class="text-button" data-open="service" data-project="${p.id}">＋ 서비스</button><button class="text-button danger" data-delete="projects" data-id="${p.id}" data-name="${escape(p.name)}">삭제</button></div></article>`).join('')}</div>`;
+let detailId = '';
+let tab = '개요';
+function projectJobs(id: string) {
+  const ids = new Set(state.services.filter(item => item.projectId === id).map(item => item.id));
+  return state.buildJobs.filter(job => ids.has(job.serviceId)).reverse();
 }
-
+function healthState(job: Snapshot['buildJobs'][number]) {
+  if (!job.checkedAt || Date.now() - Date.parse(job.checkedAt) >= 150000) return 'unknown';
+  return job.health ?? 'unknown';
+}
+function runtimeStatus(jobs: Snapshot['buildJobs']) {
+  const live = jobs.filter(job => job.active);
+  if (!live.length) return '<span class="badge neutral">미배포</span>';
+  if (live.some(job => healthState(job) === 'failed')) return '<span class="badge failed">응답 오류</span>';
+  if (live.some(job => healthState(job) !== 'ok')) return '<span class="badge waiting">활성 · 상태 미확인</span>';
+  return '<span class="badge healthy">정상 응답</span>';
+}
+function projectSummaries() {
+  const byService = new Map(state.services.map(service=>[service.id, service.projectId]));
+  const byProject = new Map(state.projects.map(p=>[p.id, {p, jobs: [] as Snapshot['buildJobs'], failed:false, attention:false}]));
+  const seen = new Set<string>();
+  for (let i = state.buildJobs.length-1; i >= 0; i--) {
+    const job = state.buildJobs[i];
+    const entry = byProject.get(byService.get(job.serviceId) ?? '');
+    if (!entry) continue;
+    entry.jobs.push(job);
+    if (!seen.has(job.serviceId) && job.status === 'failed') entry.failed = true;
+    seen.add(job.serviceId);
+    if (entry.failed || (job.active && healthState(job) !== 'ok')) entry.attention = true;
+  }
+  return [...byProject.values()];
+}
+function projectCards(projects: ReturnType<typeof projectSummaries>) {
+  if (!state.projects.length) return empty('▦', '첫 프로젝트를 만들어 보세요', '이름만 입력해도 시작할 수 있습니다.', 'project', '프로젝트 추가');
+  if (view === 'overview') projects.sort((a,b)=>Number(b.attention)-Number(a.attention));
+  return `<div class="card-grid">${projects.map(({p,jobs,failed}) => {
+    return `<article class="project-card"><div class="card-top"><span class="app-icon">${p.kind === 'mcp' ? '⌘' : '▦'}</span>${runtimeStatus(jobs)}</div>
+      <h3>${escape(p.name)}</h3><p class="domain">${escape(p.repository || 'Git 미연결')}</p>
+      <div class="project-meta"><span>서비스 ${state.services.filter(item => item.projectId === p.id).length}개</span>
+      ${failed ? '<span class="badge failed">최근 작업 실패</span>' : jobs.some(j => ['running','queued'].includes(j.status)) ? '<span class="badge waiting">배포 진행 중</span>' : ''}</div>
+      <div class="card-bottom"><span>${escape(p.domain || p.defaultUrl)}</span><button class="button secondary small" data-detail="${p.id}">상세 보기 →</button></div></article>`;
+  }).join('')}</div>`;
+}
+function projectDetail(p: ProjectView) {
+  const services = state.services.filter(item => item.projectId === p.id);
+  const jobs = projectJobs(p.id);
+  const add = `<button class="button secondary" data-open="service" data-project="${p.id}">＋ 서비스 추가</button>`;
+  const version = `<button class="button secondary" data-project-installers="${p.id}">설치형 버전 관리</button>`;
+  const deploy = p.repository ? `<button class="button primary" data-project-deploy="${p.id}">프로젝트 배포</button>` : '';
+  const link = `<button class="button secondary" data-repository="${p.id}">${p.repository ? '저장소 변경' : 'Git 연결'}</button>`;
+  const tabs = ['개요', ...(services.length ? ['서비스'] : []), '배포', ...(jobs.length ? ['로그'] : []), '설정'];
+  if (!tabs.includes(tab)) tab = '개요';
+  const nav = `<div class="project-tabs">${tabs.map(t => `<button class="button ${t === tab ? 'primary' : 'secondary'}" data-tab="${t}" aria-pressed="${t === tab}">${t}</button>`).join('')}<button class="text-button" data-refresh>새로고침</button></div>`;
+  const actions = `<div class="inline-actions">${add}${version}${deploy || link}</div>`;
+  if (tab === '서비스') {
+    const connected = services.map(item => {
+      const refs = [item.deployment?.databaseRef,item.deployment?.storageRef,item.deployment?.redisRef];
+      const kinds = ['PostgreSQL','MinIO','Redis'].filter((_,i)=>refs[i]);
+      return kinds.length ? `<p class="field-note">${escape(serviceDisplayName(item.name))} · ${kinds.join(' · ')}</p>` : '';
+    }).join('');
+    return nav + section('서비스', serviceTable(services), add) + section('공용 자원',
+      connected || '<p class="quiet">연결된 자원이 없습니다.</p>', '<button class="button secondary" data-view="shared">인프라에서 연결 관리</button>');
+  }
+  if (tab === '배포') return nav + section('버전 및 배포', `<div class="inline-actions">${deploy || link}${version}</div>`) + section('작업 이력', buildQueue(jobs));
+  if (tab === '로그') return nav + section('서비스별 앱 로그', buildQueue(jobs.filter(job => job.status !== 'queued')));
+  if (tab === '설정') return nav + section('Git 저장소', `<div class="project-card">${escape(p.repository || '미연결')} ${p.repository ? ' · '+escape(p.branch) : ''}
+    <p class="field-note">${p.gitAuth ? escape(p.gitAuth.provider+' · '+p.gitAuth.username) : ''}</p><div class="inline-actions">${link}
+    ${p.repository ? `<button class="text-button" data-detach="${p.id}">연결 해제</button>` : ''}
+    ${p.accountId ? '<button class="text-button" data-view="settings">계정 관리</button>' : p.repository ? `<button class="text-button" data-open="git-auth" data-project="${p.id}">프로젝트 PAT 관리</button>` : ''}</div></div>`)
+    + section('환경 변수', `<div class="project-card">
+      <p class="field-note">선택한 환경의 모든 앱 서비스에 다음 배포부터 적용합니다. 저장한 값은 다시 표시하지 않습니다.</p>
+      ${(p.variables || []).map(v=>`<div class="inline-actions">${deploymentEnvironmentNames[v.environment]} · ${escape(v.name)} · ••••••
+        <button class="text-button danger" data-unset="${v.environment}/${escape(v.name)}">삭제</button></div>`).join('')}
+      <form id="variables" class="inline-actions"><label>환경<select name="target"><option value="dev">개발</option><option value="test">테스트</option><option value="release">운영</option></select></label>
+        <label>이름<input name="key" required placeholder="APP_KEY" pattern="APP_[A-Z0-9_]{1,60}"></label>
+        <label>값<input name="value" type="password" required maxlength="4096" autocomplete="off"></label><button class="button secondary">저장</button></form></div>`)
+    + section('도메인', `<p class="field-note">${escape(p.domain || p.defaultUrl || '미설정')}</p><button class="text-button" data-view="shared">Nginx 설정</button>`)
+    + section('MCP 연결', connections(state.bindings.filter(item => item.projectId === p.id)), `<button class="text-button" data-open="binding" data-project="${p.id}">연결 추가</button>`)
+    + section('프로젝트 삭제', `<button class="text-button danger" data-delete="projects" data-id="${p.id}" data-name="${escape(p.name)}">프로젝트 삭제</button>`);
+  return nav + section('운영 상태', `<div class="project-card">${runtimeStatus(jobs)}
+    ${!services.length ? '<h3>아직 등록된 서비스가 없습니다.</h3>' : ''}
+    ${jobs.filter(j=>j.active).map(j=>`<p class="field-note">${escape(services.find(item=>item.id===j.serviceId)?.name)} · ${escape(j.commitSha.slice(0,8))} · ${runtimeStatus([j])} ${j.checkedAt ? new Date(j.checkedAt).toLocaleString('ko-KR') : ''}</p>`).join('')}
+    ${actions}</div>`) + (jobs.length ? section('최근 작업', buildQueue(jobs.slice(0,5))) : '');
+}
 const languageNames: Record<Language, string> = { python: 'Python', rust: 'Rust', typescript: 'TypeScript' };
-function serviceTable() {
-  if (!state.services.length) return empty('▦', '프로젝트에 서비스를 추가하세요', '같은 저장소에 있는 웹 앱, API, MCP를 서로 다른 서비스로 설정하세요.', state.projects.length ? 'service' : 'project', state.projects.length ? '서비스 추가' : '프로젝트 추가');
-  return `<div class="table-wrap"><table><thead><tr><th>프로젝트 / 서비스</th><th>빌드 설정</th><th>접속 경로 / 포트</th><th>작업</th></tr></thead><tbody>${state.services.map(item => `<tr><td><strong>${escape(serviceDisplayName(item.name))}</strong><small>${escape(state.projects.find(p => p.id === item.projectId)?.name)} · ${languageNames[item.language]} · ${item.kind === 'mcp' ? 'MCP' : '앱'}</small></td><td><span class="endpoint">${escape(item.dockerfile)}</span><small>컨텍스트: ${escape(item.buildContext)}</small><small>소스: ${escape(item.sourcePath)}</small></td><td><span class="endpoint">${escape(item.basePath)}/</span><small>내부 포트 ${item.containerPort || '자동 확인'} · ${state.buildJobs.some(job => job.active && job.serviceId === item.id) ? '활성 배포 있음' : '미배포'}</small></td><td><div class="service-actions"><button class="text-button" data-plan="${item.id}">배포 계획</button><button class="text-button" data-edit="${item.id}">편집</button><button class="text-button danger" data-delete="services" data-id="${item.id}" data-name="${escape(item.name)}">삭제</button></div></td></tr>`).join('')}</tbody></table></div>`;
+function serviceTable(items = state.services) {
+  if (!items.length) return empty('▦', '프로젝트에 서비스를 추가하세요', '같은 저장소에 있는 웹 앱, API, MCP를 서로 다른 서비스로 설정하세요.', state.projects.length ? 'service' : 'project', state.projects.length ? '서비스 추가' : '프로젝트 추가');
+  return `<div class="table-wrap"><table><thead><tr><th>프로젝트 / 서비스</th><th>빌드 설정</th><th>접속 경로 / 포트</th><th>작업</th></tr></thead><tbody>${items.map(item => `<tr><td><strong>${escape(serviceDisplayName(item.name))}</strong><small>${escape(state.projects.find(p => p.id === item.projectId)?.name)} · ${languageNames[item.language]} · ${item.kind === 'mcp' ? 'MCP' : '앱'}</small></td><td><span class="endpoint">${escape(item.dockerfile)}</span><small>컨텍스트: ${escape(item.buildContext)}</small><small>소스: ${escape(item.sourcePath)}</small></td><td><span class="endpoint">${escape(item.basePath)}/</span><small>내부 포트 ${item.containerPort || '자동 확인'} · ${state.buildJobs.some(job => job.active && job.serviceId === item.id) ? '활성 배포 있음' : '미배포'}</small></td><td><div class="service-actions"><button class="text-button" data-plan="${item.id}">배포 계획</button><button class="text-button" data-edit="${item.id}">편집</button><button class="text-button danger" data-delete="services" data-id="${item.id}" data-name="${escape(item.name)}">삭제</button></div></td></tr>`).join('')}</tbody></table></div>`;
 }
 
-function buildQueue() {
-  if (!state.buildJobs.length) return '<p class="quiet">등록된 배포 작업이 없습니다.</p>';
+function buildQueue(items = state.buildJobs) {
+  if (!items.length) return '<p class="quiet">등록된 배포 작업이 없습니다.</p>';
   const status = { queued: '대기', running: '실행 중', deployed: '완료', failed: '실패' };
-  const rows = state.buildJobs.map(job => {
+  const rows = items.map(job => {
     const service = state.services.find(item => item.id === job.serviceId);
     const project = state.projects.find(item => item.id === service?.projectId);
     const label = job.active ? `활성${job.hostPort ? ` · 호스트 ${job.hostPort}` : ''}` : status[job.status];
     const evidence = job.evidence;
     const detail = evidence ? `<small title="${escape(evidence.image)}">이미지 ${escape(evidence.image.slice(7, 19))}${evidence.migrationVersion ? ` · DB ${escape(evidence.migrationVersion)}` : ''}</small>` : '';
+    const active = state.buildJobs.find(j => j.serviceId === job.serviceId && j.active);
+    const settings = service?.deployment;
+    const canRestore = !project?.variables?.some(v=>v.environment===(settings?.environment || 'dev')) && active && !active.projectDeploymentId && !job.projectDeploymentId && job.status === 'deployed' && !job.active &&
+      !settings?.databaseRef && !settings?.redisRef && !settings?.storageRef && !settings?.migration.length;
+    const rollback = canRestore ? `<button class="text-button" data-rollback="${job.id}" data-active="${active.id}">이 버전 복구</button>` : '';
     const action = job.status === 'queued' ? `<button class="text-button" data-cancel-build="${escape(job.id)}">${job.projectDeploymentId ? '프로젝트 배포 취소' : '취소'}</button>` : deploymentLogButton(job.id, serviceDisplayName(service?.name) || '서비스');
-    return `<tr><td>${escape(project?.name)} / ${escape(serviceDisplayName(service?.name))}</td><td><code class="endpoint" title="${escape(job.commitSha)}">${escape(job.commitSha.slice(0, 12))}</code></td><td>${new Date(job.createdAt).toLocaleString('ko-KR')}</td><td>${label}${job.error ? `<small>${escape(job.error)}</small>` : ''}${detail}</td><td>${action}</td></tr>`;
+    return `<tr><td>${escape(project?.name)} / ${escape(serviceDisplayName(service?.name))}</td><td><code class="endpoint" title="${escape(job.commitSha)}">${escape(job.commitSha.slice(0, 12))}</code></td><td>${new Date(job.createdAt).toLocaleString('ko-KR')}</td><td>${label}${job.phase && job.status !== 'deployed' ? `<small>${escape(job.phase)}</small>` : ''}${job.error ? `<small>${escape(job.error)}</small>` : ''}${detail}</td><td>${action}${rollback}</td></tr>`;
   }).join('');
   return `<div class="table-wrap"><table><thead><tr><th>프로젝트 / 서비스</th><th>커밋</th><th>등록 시각</th><th>상태</th><th>작업</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
@@ -148,10 +237,10 @@ function mcpTable() {
   if (!state.mcps.length) return empty('⌘', '연결할 도구를 모아보세요', '외부 MCP를 등록하거나 직접 배포할 MCP를 연결하세요.', 'mcp', 'MCP 등록');
   return `<div class="table-wrap"><table><thead><tr><th>MCP / 연결 주소</th><th>출처</th><th>상태</th><th>연결</th><th><span class="sr-only">작업</span></th></tr></thead><tbody>${state.mcps.map(m => `<tr><td><strong>${escape(m.name)}</strong><small class="endpoint">${escape(m.endpoint)}</small></td><td>${m.source === 'managed' ? '직접 배포' : '외부 서비스'}</td><td><span class="badge neutral">연결 미확인</span></td><td>${state.bindings.filter(b => b.mcpId === m.id).length}개 프로젝트</td><td><button class="text-button danger" data-delete="mcps" data-id="${m.id}" data-name="${escape(m.name)}">삭제</button></td></tr>`).join('')}</tbody></table></div>`;
 }
-function connections() {
+function connections(items = state.bindings) {
   const intro = '<p class="section-note">정책은 설계 정보로 저장됩니다. MCP 호출 및 실제 권한 집행은 후속 버전에서 지원합니다.</p>';
-  if (!state.bindings.length) return intro + empty('⇄', '아직 연결된 MCP가 없습니다', '프로젝트와 MCP를 각각 등록한 다음 연결하세요.', state.projects.length && state.mcps.length ? 'binding' : '', 'MCP 연결');
-  return intro + `<div class="connection-list">${state.bindings.map(b => `<div class="connection"><strong>${escape(state.projects.find(p => p.id === b.projectId)?.name)}</strong><span class="connection-arrow">→</span><strong>${escape(state.mcps.find(m => m.id === b.mcpId)?.name)}</strong><span class="badge">${b.policy === 'read-only' ? '읽기 전용 예정' : '승인 후 실행 예정'}</span><button class="text-button danger" data-delete="bindings" data-id="${b.id}" data-name="MCP 연결">해제</button></div>`).join('')}</div>`;
+  if (!items.length) return intro + empty('⇄', '아직 연결된 MCP가 없습니다', '프로젝트와 MCP를 각각 등록한 다음 연결하세요.', state.projects.length && state.mcps.length ? 'binding' : '', 'MCP 연결');
+  return intro + `<div class="connection-list">${items.map(b => `<div class="connection"><strong>${escape(state.projects.find(p => p.id === b.projectId)?.name)}</strong><span class="connection-arrow">→</span><strong>${escape(state.mcps.find(m => m.id === b.mcpId)?.name)}</strong><span class="badge">${b.policy === 'read-only' ? '읽기 전용 예정' : '승인 후 실행 예정'}</span><button class="text-button danger" data-delete="bindings" data-id="${b.id}" data-name="MCP 연결">해제</button></div>`).join('')}</div>`;
 }
 function activity(limit = 30) {
   if (!state.events.length) return '<div class="quiet">등록과 연결을 시작하면 변경 이력이 여기에 표시됩니다.</div>';
@@ -443,16 +532,30 @@ document.addEventListener('submit', event => {
   if (project) void changeShared(`/api/projects/${project.id}/shared-resources`, { environment: data.get('environment'), kind: data.get('kind') });
 });
 function render() {
+  const project = view === 'projects' && state.projects.find(p => p.id === detailId);
   const [breadcrumb, title, description] = titles[view];
+  $('.actions').innerHTML = project ? '<button class="button secondary" data-view="projects">← 프로젝트 목록</button>'
+    : view === 'mcps' ? '<button class="button primary" data-open="mcp">MCP 등록</button>'
+    : ['overview','projects'].includes(view) ? '<button class="button primary" data-open="project">＋ 프로젝트 추가</button>' : '';
+  $('.notice').hidden = true;
   $('#breadcrumb').textContent = breadcrumb; $('#page-title').textContent = title; $('#page-description').textContent = description;
-  $('#nav-projects').textContent = String(state.projects.length); $('#nav-mcps').textContent = String(state.mcps.length); $('#nav-services').textContent = String(state.services.length);
+  $('#nav-projects').textContent = String(state.projects.length); $('#nav-mcps').textContent = String(state.mcps.length);
   document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach(button => button.classList.toggle('active', button.dataset.view === view));
   const connect = '<button class="button secondary small" data-open="binding">＋ MCP 연결</button>';
-  const metrics = `<div class="metrics">${[['프로젝트', state.projects.length, '등록된 앱과 MCP 서버', '▦'], ['MCP 레지스트리', state.mcps.length, '직접 배포 및 외부 서비스', '⌘'], ['프로젝트 연결', state.bindings.length, '프로젝트와 도구의 연결', '⇄']].map(([label, number, sub, icon]) => `<div class="metric"><div>${label}<span>${icon}</span></div><strong>${number}<small>개</small></strong><p>${sub}</p></div>`).join('')}</div>`;
-  $('#content').innerHTML = view === 'overview' ? metrics + section('프로젝트', projectCards(), '<button class="text-button" data-view="projects">모두 보기 ↗</button>') + section('MCP 레지스트리', mcpTable(), '<button class="text-button" data-view="mcps">모두 보기 ↗</button>') + section('최근 활동', activity(5))
-    : view === 'projects' ? section(`프로젝트 <span class="count">${state.projects.length}</span>`, projectCards())
+  const summaries = view === 'overview' || view === 'projects' ? projectSummaries() : [];
+  const active = state.buildJobs.filter(job=>job.active);
+  const metrics = view !== 'overview' ? '' : `<div class="metrics">${[['프로젝트', state.projects.length, '등록된 앱과 MCP 서버', '▦'], ['정상 응답 서비스', active.filter(j=>healthState(j)==='ok').length, `활성 배포 ${active.length}개 기준`, '◈'], ['확인할 프로젝트', summaries.filter(entry=>entry.attention).length, '작업 실패 · 응답 오류 · 미확인', '△']].map(([label, number, sub, icon]) => `<div class="metric"><div>${label}<span>${icon}</span></div><strong>${number}<small>개</small></strong><p>${sub}</p></div>`).join('')}</div>`;
+  if (project) {
+    $('#page-title').textContent = project.name;
+    $('#page-description').textContent = project.repository || 'Git 미연결';
+    $('#content').innerHTML = projectDetail(project);
+    return;
+  }
+  if (view === 'settings') { renderSettings(); return; }
+  $('#content').innerHTML = view === 'overview' ? metrics + section('프로젝트', projectCards(summaries), '<button class="text-button" data-view="projects">모두 보기 ↗</button>') + section('최근 활동', activity(5))
+    : view === 'projects' ? section(`프로젝트 <span class="count">${state.projects.length}</span>`, projectCards(summaries), '<button class="text-button" data-view="services">전체 서비스 및 배포 작업</button>')
     : view === 'services' ? section(`서비스 <span class="count">${state.services.length}</span>`, serviceTable(), '<button class="button secondary small" data-open="service">＋ 서비스 추가</button>') + section('배포 작업', buildQueue(), '<button class="text-button" data-refresh>새로고침</button>')
-    : view === 'mcps' ? section(`MCP 레지스트리 <span class="count">${state.mcps.length}</span>`, mcpTable())
+    : view === 'mcps' ? section(`MCP 레지스트리 <span class="count">${state.mcps.length}</span>`, mcpTable()) + section('프로젝트별 MCP 연결', connections(), connect)
     : view === 'shared' ? sharedPanel()
     : view === 'connections' ? section('프로젝트별 MCP 연결', connections(), connect)
     : section('변경 이력', activity());
@@ -501,7 +604,7 @@ async function refreshProjectDeployments(session: ProjectDeploymentDialog) {
         <section class="deployment-guide">
           <h3>${deploymentEnvironmentNames[item.environment]} · ${projectDeployStatus[item.status]}</h3>
           <p>코드 버전 <code>${escape(item.commitSha.slice(0, 8))}</code></p>
-          <ol>${item.steps.map(step => `<li><strong>${escape(serviceDisplayName(step.name))}</strong> · ${projectDeployStatus[step.status]}
+          <ol>${item.steps.map(step => `<li><strong>${escape(serviceDisplayName(step.name))}</strong> · ${projectDeployStatus[step.status]}${step.phase && step.status !== 'deployed' ? ' · '+escape(step.phase) : ''}
             ${step.status === 'deployed' && step.address.startsWith('https://') ? `<a href="${escape(step.address)}" target="_blank" rel="noopener">접속 주소 열기</a>` : ''}
             ${step.status !== 'queued' ? deploymentLogButton(step.jobId, serviceDisplayName(step.name)) : ''}
             ${step.error ? `<div>${escape(step.error)}</div>` : ''}</li>`).join('')}</ol>
@@ -816,47 +919,195 @@ function providerFor(repository: string) {
       : url.hostname === 'github.com' ? 'github' : url.hostname === 'gitlab.com' ? 'gitlab' : '';
   } catch { return ''; }
 }
-function wireRepositoryPicker() {
-  const picker = $<HTMLSelectElement>('#forgejo-picker');
-  const note = $('#forgejo-picker-note');
+const accountDialog = $<HTMLDialogElement>('#account-dialog');
+let repositoryProject = '';
+let rotating = '';
+const accountLabel = (a: GitAccount) => a.origin + ' · ' + a.username;
+function renderSettings() {
+  $('#content').innerHTML = section('Git 계정', '<div class="account-list" id="account-list">불러오는 중…</div>',
+    '<button class="button primary small" data-account="">＋ 계정 추가</button>') +
+    section('저장 공간', `<div class="project-card"><div id="storage-output" role="status">측정 중…</div>
+      <button class="text-button" data-refresh>다시 측정</button>
+      <p class="field-note">30일 이상 중지된 독립 배포 컨테이너 중 최근 두 버전과 마운트·승격·복구 참조를 제외합니다. 이미지, 볼륨과 공용 캐시는 유지합니다.</p>
+      <div class="inline-actions"><button class="button secondary" id="preview-cleanup">정리 미리보기</button>
+      <button class="button secondary" id="auto-cleanup" disabled>자동 정리 조회 중</button></div>
+      <div id="cleanup-result" class="field-note" role="status"></div></div>`) +
+    section('새 앱 컨테이너 로그', `<div class="project-card"><label>순환 저장 정책<select disabled id="log-mode">
+      <option value="economy">절약형 · 10MB × 3개</option><option value="standard">표준형 · 20MB × 3개</option>
+      <option value="debug">상세 보관 · 50MB × 3개 (1시간 동안 새로 생성할 앱)</option></select></label>
+      <p class="field-note">상세 보관 종료 후 새 앱은 절약형으로 생성됩니다. 기존 컨테이너는 재배포 전까지 생성 당시 한도를 유지합니다.</p>
+      <button class="button secondary" disabled id="save-logs">정책 저장</button><p id="policy-status" role="status"></p></div>`);
+  const list = $('#account-list');
+  void request<GitAccount[]>('/api/git-accounts').then(accounts => {
+    list.innerHTML = accounts.map(a => `<div class="project-card"><h3>${escape(accountLabel(a))}</h3>
+      <p>연결 프로젝트 · ${escape(state.projects.filter(p=>p.accountId===a.id).map(p=>p.name).join(', ') || '없음')}</p>
+      <div class="inline-actions"><button class="button secondary small" data-import="${a.id}">저장소 보기</button>
+      <button class="text-button" data-account="${a.id}" data-provider="${a.provider}">PAT 교체</button>
+      <button class="text-button danger" data-forget="${a.id}">계정 삭제</button></div></div>`).join('') || '<p class="quiet">등록된 Git 계정이 없습니다.</p>';
+  }).catch(error => { list.textContent = errorMessage(error); });
+  const storage = $('#storage-output');
+  void request<{total:number|null;available:number|null;docker:string|null}>('/api/storage').then(info => {
+    const size = (bytes:number) => (bytes / 1024**3).toFixed(1) + ' GiB';
+    storage.textContent = (info.total && info.available !== null ? `DB 디스크 · 전체 ${size(info.total)} 중 ${size(info.available)} 사용 가능` : '디스크 확인 불가') +
+      '\nDocker 전체 · 항목 / 사용량 / Docker가 계산한 회수 가능량\n' + (info.docker || 'Docker 확인 불가');
+  }).catch(error => { storage.textContent = errorMessage(error); });
+  const picker = $<HTMLSelectElement>('#log-mode'), save = $<HTMLButtonElement>('#save-logs'), status = $('#policy-status');
+  const preview = $<HTMLButtonElement>('#preview-cleanup');
+  const auto = $<HTMLButtonElement>('#auto-cleanup');
+  const report = $('#cleanup-result');
+  const updateAuto = (enabled:boolean) => {
+    auto.textContent = enabled ? '자동 정리 끄기' : '매일 자동 정리 켜기';
+    auto.disabled = false;
+    auto.onclick = async () => {
+      if (!enabled && !confirm('워커가 매일 위 조건에 맞는 중지 컨테이너를 최대 50개 삭제합니다. 쓰기 계층과 로그는 복구할 수 없습니다. 활성화할까요?')) return;
+      auto.disabled = true;
+      try {
+        await request('/api/storage/cleanup','PUT',{enabled:!enabled,confirmed:true});
+        updateAuto(!enabled);
+      } catch (error) { report.textContent = errorMessage(error); auto.disabled = false; }
+    };
+  };
+  preview.onclick = async () => {
+    report.textContent = '확인 중…';
+    preview.disabled = true;
+    try {
+      const {items} = await request<{items:{id:string;service:string;bytes:number;job:string}[]}>('/api/storage/cleanup');
+      report.textContent = items.length ? `쓰기 계층 합계 ${(items.reduce((n,i)=>n+i.bytes,0)/1048576).toFixed(1)} MiB (로그 제외) · ${items.map(i=>i.service+' '+i.job.slice(0,8)).join(', ')} ` : '정리할 컨테이너가 없습니다.';
+      if (!items.length) return;
+      const clean = document.createElement('button');
+      clean.className = 'text-button danger';
+      clean.textContent = `${items.length}개 삭제`;
+      report.append(clean);
+      clean.onclick = async () => {
+        if (!confirm('표시된 중지 컨테이너의 쓰기 계층과 로그를 영구 삭제할까요?')) return;
+        clean.disabled = preview.disabled = true;
+        try {
+          const result = await request<{removed:number;skipped:number;failed:number}>('/api/storage/cleanup','POST',{ids:items.map(i=>i.id),confirmed:true});
+          report.textContent = `정리 ${result.removed} · 제외 ${result.skipped} · 실패 ${result.failed}`;
+        } catch (error) { report.textContent = errorMessage(error); }
+        finally { preview.disabled = false; }
+      };
+    } catch (error) { report.textContent = errorMessage(error); }
+    finally { preview.disabled = false; }
+  };
+  void request<{mode:string;cleanup:boolean}>('/api/settings/logs').then(data => {
+    updateAuto(data.cleanup);
+    picker.value = data.mode;
+    picker.disabled = save.disabled = false;
+  }).catch(error=>{ status.textContent = errorMessage(error); });
+  save.onclick = async () => {
+    picker.disabled = save.disabled = true;
+    try { await request('/api/settings/logs','PUT',{mode:picker.value}); status.textContent = '저장했습니다.'; }
+    catch (error) { status.textContent = errorMessage(error); }
+    finally { picker.disabled = save.disabled = false; }
+  };
+}
+$('#account-cancel').onclick = () => accountDialog.close();
+accountDialog.onclose = () => { $<HTMLInputElement>('#account-token').value = ''; };
+$<HTMLFormElement>('#account-form').onsubmit = async event => {
+  event.preventDefault();
+  const save = $<HTMLButtonElement>('#account-save');
+  save.disabled = true;
+  try {
+    const saved = await request<GitAccount>('/api/git-accounts' + (rotating ? '/' + rotating : ''), rotating ? 'PUT' : 'POST',
+      { provider: $<HTMLSelectElement>('#provider').value, token: $<HTMLInputElement>('#account-token').value });
+    accountDialog.close();
+    if ($<HTMLDialogElement>('#editor').open) {
+      const select = $<HTMLSelectElement>('#git-account');
+      select.add(new Option(accountLabel(saved), saved.id));
+      select.value = saved.id;
+      select.dispatchEvent(new Event('change'));
+    } else if (view === 'settings') renderSettings();
+  } catch (error) { $('#account-error').textContent = errorMessage(error); }
+  finally { save.disabled = false; }
+};
+function wireRepositoryPicker(initial = '') {
+  const account = $<HTMLSelectElement>('#git-account');
+  const picker = $<HTMLSelectElement>('#repo-picker');
+  const note = $('#repo-note');
+  const search = $<HTMLInputElement>('#repo-search');
   const url = control('repository') as HTMLInputElement;
   const branch = control('branch');
-  let priorUrl = '';
-  let priorBranch = branch.value;
-  url.addEventListener('change', () => { control('gitProvider').value = providerFor(url.value); });
-  picker.disabled = true;
-  void request<ForgejoRepository[]>('/api/forgejo/repositories').then(items => {
-    if (!picker.isConnected) return;
-    picker.insertAdjacentHTML('beforeend', items.map(repo => `<option value="${escape(repo.cloneUrl)}">${escape(repo.fullName)}${repo.private ? ' · 비공개' : ''}</option>`).join(''));
-    picker.disabled = !items.length;
-    note.textContent = items.length ? '' : '공용 환경에서 Forgejo 저장소를 연결하면 여기에서 선택할 수 있습니다.';
-    picker.addEventListener('change', () => {
-      const selected = items.find(repo => repo.cloneUrl === picker.value);
-      if (!url.readOnly) { priorUrl = url.value; priorBranch = branch.value; }
-      url.readOnly = Boolean(selected);
-      url.value = selected?.cloneUrl ?? priorUrl;
-      branch.value = selected?.branch ?? priorBranch;
-      control('gitProvider').value = selected ? 'forgejo' : providerFor(url.value);
-      note.textContent = [selected?.private ? '비공개 저장소의 프로젝트 배포에는 별도의 읽기 PAT가 필요합니다.' : '',
-        selected?.empty ? '첫 커밋을 푸시한 뒤 배포할 수 있습니다.' : ''].filter(Boolean).join(' ');
-      if (selected?.private) $<HTMLDetailsElement>('.git-auth-panel').open = true;
-    });
-  }).catch(error => { if (picker.isConnected) note.textContent = errorMessage(error); });
+  const name = repositoryProject ? null : control('name');
+  const legacy = document.querySelector<HTMLDetailsElement>('#legacy-auth');
+  let version = 0;
+  let items: ForgejoRepository[] = [];
+  let autoName = '';
+  function filter() {
+    const term = search.value.toLowerCase().trim();
+    picker.replaceChildren(new Option('저장소 선택', ''));
+    for (const item of items.filter(r=>r.fullName.toLowerCase().includes(term))) {
+      picker.add(new Option(item.fullName + (item.private ? ' · 비공개' : ''), item.cloneUrl));
+    }
+    picker.value = items.some(item=>item.cloneUrl===url.value) ? url.value : '';
+    note.textContent = picker.options.length > 1 ? '' : '일치하는 저장소가 없습니다.';
+  }
+  picker.onchange = () => {
+    const selected = items.find(r => r.cloneUrl === picker.value);
+    url.value = selected?.cloneUrl || '';
+    branch.value = selected?.branch || 'main';
+    if (name && (!name.value.trim() || name.value === autoName)) name.value = autoName = selected?.name || '';
+    if (legacy) control('gitProvider').value = providerFor(url.value);
+    note.textContent = selected?.empty ? '첫 커밋을 푸시한 뒤 배포할 수 있습니다.' : '';
+  };
+  search.oninput = filter;
+  account.onchange = async () => {
+    const versionAtStart = ++version;
+    const id = account.value;
+    const shared = id && id !== 'local';
+    url.value = search.value = '';
+    branch.value = 'main';
+    picker.replaceChildren();
+    items = [];
+    $('#repo-options').hidden = !id;
+    if (legacy) {
+      legacy.hidden = Boolean(shared);
+      control('gitToken').value = '';
+    }
+    note.textContent = '';
+    if (!id) return;
+    note.textContent = '저장소 목록을 불러오는 중…';
+    try {
+      const rows = await request<ForgejoRepository[]>(id === 'local' ? '/api/forgejo/repositories' : '/api/git-accounts/'+id+'/repositories');
+      if (versionAtStart !== version || !account.isConnected) return;
+      items = rows;
+      filter();
+    } catch (error) { if (versionAtStart === version) note.textContent = errorMessage(error); }
+  };
+  url.onchange = () => { if (legacy) control('gitProvider').value = providerFor(url.value); };
+  void request<GitAccount[]>('/api/git-accounts').then(rows => {
+    if (!account.isConnected) return;
+    for (const a of rows) if (![...account.options].some(o=>o.value===a.id)) account.add(new Option(accountLabel(a), a.id));
+    if (initial && !account.value && !url.value) { account.value = initial; account.dispatchEvent(new Event('change')); }
+  }).catch(error => { note.textContent = errorMessage(error); });
 }
-function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
+function openEditor(type: EditorType, projectId = '', serviceId = '', accountId = ''): void {
   const gitProject = type === 'git-auth' ? state.projects.find(item => item.id === projectId) : undefined;
   if (type === 'git-auth' && !gitProject?.repository) return;
   editorType = type;
-  editingServiceId = serviceId;
+  editingServiceId = type === 'service' ? serviceId : '';
   editingGitProjectId = gitProject?.id ?? '';
   $<HTMLFormElement>('#editor-form').reset(); $('#form-error').hidden = true;
   $('#dialog-title').textContent = { service: serviceId ? '서비스 배포 설정' : '서비스 추가', project: '프로젝트 추가', mcp: 'MCP 등록', binding: '프로젝트에 MCP 연결', 'git-auth': 'Git 인증 관리' }[type];
   $<HTMLButtonElement>('#submit-dialog').disabled = false;
   $('#submit-dialog').textContent = type === 'git-auth' ? (gitProject?.gitAuth ? 'PAT 교체' : 'PAT 저장') : serviceId ? '설정 저장' : '등록하기';
-  if (type === 'project') $('#form-fields').innerHTML = field('프로젝트 이름', 'name', 'my-awesome-app', true) + '<label>프로젝트 유형<select name="kind"><option value="app">애플리케이션</option><option value="mcp">MCP 서버</option></select></label>' + '<label>공용 Forgejo 저장소<select id="forgejo-picker"><option value="">직접 URL 입력</option></select></label><p id="forgejo-picker-note" class="field-note" role="status">저장소 목록을 불러오는 중…</p>' + field('Git 저장소 URL · 선택', 'repository', 'https://github.com/you/project', false, 'url') + field('배포 브랜치', 'branch', 'main', true) + field('도메인 · 선택', 'domain', 'app.example.com') + '<details class="git-auth-panel"><summary>비공개 저장소 인증</summary>' + gitFields() + '</details>';
+  repositoryProject = type === 'project' ? projectId : '';
   if (type === 'project') {
-    control('branch').value = 'main';
-    wireRepositoryPicker();
+    const existing = state.projects.find(p => p.id === projectId);
+    $('#dialog-title').textContent = existing ? 'Git 저장소 연결' : '프로젝트 추가';
+    $('#submit-dialog').textContent = existing ? '연결 저장' : '프로젝트 생성';
+    $('#form-fields').innerHTML = (existing ? `<p class="field-note">${escape(existing.name)} · 저장하면 기존 연결과 프로젝트 전용 PAT가 교체됩니다.</p>`
+      : field('프로젝트 이름', 'name', '예: DocFlow', true)) +
+      `<details class="git-auth-panel" id="git-panel" ${existing || accountId ? 'open' : ''}><summary>Git 저장소 연결${existing ? '' : ' · 선택'}</summary>
+      <label>Git 계정<select id="git-account" name="accountId"><option value="">직접 URL 입력</option><option value="local">공용 Forgejo 목록</option></select></label>
+      <button type="button" data-account="" class="text-button">＋ Git 계정 추가</button>
+      <div id="repo-options" hidden><label>저장소 검색<input id="repo-search" type="search"></label><label>저장소<select id="repo-picker"></select></label></div>
+      <p class="field-note" role="status" id="repo-note"></p>` + field('Git 저장소 URL','repository','https://github.com/owner/repo',Boolean(existing),'url') +
+      field('배포 브랜치','branch','main',true) +
+      (existing ? '' : '<details id="legacy-auth" class="git-auth-panel"><summary>프로젝트 전용 PAT</summary>'+gitFields()+'</details>') + '</details>' +
+      (existing ? '' : '<details class="git-auth-panel"><summary>고급 설정</summary><label>프로젝트 유형<select name="kind"><option value="app">애플리케이션</option><option value="mcp">MCP 서버</option></select></label>'+field('도메인 · 선택','domain','app.example.com')+'</details>');
+    control('branch').value = existing?.branch || 'main';
+    wireRepositoryPicker(accountId);
   }
   if (gitProject) {
     $('#form-fields').innerHTML = `<p class="field-note endpoint">${escape(gitProject.repository)}</p>
@@ -991,6 +1242,7 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
     $<HTMLInputElement>('[name=containerPort]').min = '1'; $<HTMLInputElement>('[name=containerPort]').max = '65535';
     $<HTMLInputElement>('[name=watchPaths]').maxLength = 8000;
     control('language').addEventListener('change', () => { control('containerPort').value = String(({ python: 8000, rust: 8080, typescript: 3000 } as Record<string, number>)[control('language').value]); });
+    if (projectId) control('projectId').value = projectId;
     $<HTMLButtonElement>('#submit-dialog').disabled = !state.projects.length;
   }
   if (type === 'mcp') {
@@ -1004,6 +1256,7 @@ function openEditor(type: EditorType, projectId = '', serviceId = ''): void {
   }
   if (type === 'binding') {
     $('#form-fields').innerHTML = `<label>사용할 프로젝트<select name="projectId" required><option value="">프로젝트 선택</option>${options(state.projects)}</select></label><label>연결할 MCP<select name="mcpId" required><option value="">MCP 선택</option>${options(state.mcps)}</select></label><label>향후 실행 정책<select name="policy"><option value="read-only">읽기 전용</option><option value="approval-required">승인 후 실행</option></select></label><p class="field-note">정책을 저장하는 단계입니다. MCP 실행 기능은 아직 제공하지 않습니다.</p>`;
+    if (projectId) control('projectId').value = projectId;
     $<HTMLButtonElement>('#submit-dialog').disabled = !state.projects.length || !state.mcps.length;
   }
   $<HTMLDialogElement>('#editor').showModal();
@@ -1029,14 +1282,68 @@ async function verifyGit(button: HTMLButtonElement) {
   } catch (error) { status.textContent = errorMessage(error); }
   finally { button.disabled = false; }
 }
+document.addEventListener('submit', async event => {
+  if (!(event.target instanceof HTMLFormElement) || event.target.id !== 'variables') return;
+  event.preventDefault();
+  const form = event.target;
+  const data = new FormData(form);
+  const button = form.querySelector('button')!;
+  button.disabled = true;
+  try {
+    await request(`/api/projects/${detailId}/variables/${data.get('target')}/${data.get('key')}`, 'PUT', {value:data.get('value')});
+    form.reset();
+    await refresh();
+  } catch (error) { showError(error); }
+  finally { button.disabled = false; }
+});
 document.addEventListener('click', async event => {
   const button = event.target instanceof Element ? event.target.closest('button') : null; if (!button) return;
+  if (button.dataset.unset) {
+    if (!confirm('이 환경 변수를 삭제할까요? 다음 배포부터 적용됩니다.')) return;
+    try { await request('/api/projects/'+detailId+'/variables/'+button.dataset.unset,'DELETE'); await refresh(); }
+    catch (error) { showError(error); }
+    return;
+  }
+  if (button.dataset.rollback) {
+    if (!confirm('이전 이미지로 다시 배포할까요? DB와 파일은 복원되지 않습니다.')) return;
+    button.disabled = true;
+    try {
+      await request('/api/build-jobs/'+button.dataset.rollback+'/rollback','POST',{activeId:button.dataset.active,confirmed:true});
+      await refresh();
+    } catch (error) { showError(error); }
+    finally { button.disabled = false; }
+    return;
+  }
+  if (button.dataset.detail) { detailId = button.dataset.detail; tab = '개요'; view = 'projects'; render(); return; }
+  if (button.dataset.tab) { tab = button.dataset.tab; render(); return; }
+  if (button.dataset.repository) { openEditor('project', button.dataset.repository); return; }
+  if (button.dataset.import) { openEditor('project', '', '', button.dataset.import); return; }
+  if (button.dataset.account !== undefined) {
+    rotating = button.dataset.account;
+    const provider = $<HTMLSelectElement>('#provider');
+    provider.value = button.dataset.provider || 'github';
+    provider.disabled = Boolean(rotating);
+    $('#account-error').textContent = '';
+    $('#account-title').textContent = rotating ? '연결된 모든 프로젝트의 PAT 교체' : 'Git 계정 추가';
+    accountDialog.showModal();
+    return;
+  }
+  if (button.dataset.forget || button.dataset.detach) {
+    if (!confirm(button.dataset.forget ? 'Dama에서 이 계정을 삭제할까요?' : '저장소 연결과 이 프로젝트 전용 PAT를 제거할까요? 공용 계정은 유지됩니다.')) return;
+    try {
+      if (button.dataset.forget) await request('/api/git-accounts/'+button.dataset.forget, 'DELETE');
+      else await request('/api/projects/'+button.dataset.detach+'/repository', 'PUT', {repository:''});
+      await refresh();
+    } catch (error) { showError(error); }
+    return;
+  }
   if (button.dataset.logJob) {
     openDeploymentLogs(button.dataset.logJob, button.dataset.logService ?? '서비스');
     return;
   }
   if (button.dataset.view && isView(button.dataset.view)) {
-    view = button.dataset.view; render();
+    $('#error').hidden = true;
+    detailId = ''; view = button.dataset.view; render();
     if (view === 'shared') void Promise.all([loadShared(), loadForgejo(), loadNginx()]).catch(showError);
   }
   if (button.dataset.nginx) {
@@ -1142,6 +1449,12 @@ $('#close-dialog').onclick = $('#cancel-dialog').onclick = () => $<HTMLDialogEle
 $<HTMLFormElement>('#editor-form').addEventListener('submit', async event => {
   event.preventDefault();
   const body: Record<string, unknown> = Object.fromEntries(new FormData($<HTMLFormElement>('#editor-form')));
+  if (body.accountId === 'local') delete body.accountId;
+  if (editorType === 'project' && body.accountId && !body.repository) {
+    $('#form-error').textContent = '저장소를 선택하거나 직접 URL 입력으로 전환하세요.';
+    $('#form-error').hidden = false;
+    return;
+  }
   const auth = gitAuthFromForm(body);
   delete body.gitToken;
   delete body.gitProvider;
@@ -1164,7 +1477,13 @@ $<HTMLFormElement>('#editor-form').addEventListener('submit', async event => {
   }
   const path = editorType === 'git-auth' ? `/api/projects/${editingGitProjectId}/git-auth` : editorType === 'service' ? (editingServiceId ? `/api/services/${editingServiceId}` : `/api/projects/${body.projectId}/services`) : editorType === 'project' ? '/api/projects' : editorType === 'mcp' ? '/api/mcps' : `/api/projects/${body.projectId}/bindings`;
   $<HTMLButtonElement>('#submit-dialog').disabled = true;
-  try { await request(path, editingServiceId || editingGitProjectId ? 'PUT' : 'POST', editorType === 'git-auth' ? auth : body); $<HTMLDialogElement>('#editor').close(); await refresh(); }
+  try {
+    const saved = await request<{id:string}>(repositoryProject ? '/api/projects/'+repositoryProject+'/repository' : path,
+      repositoryProject || editingServiceId || editingGitProjectId ? 'PUT' : 'POST', editorType === 'git-auth' ? auth : body);
+    if (editorType === 'project') { detailId = saved.id; tab = '개요'; view = 'projects'; }
+    $<HTMLDialogElement>('#editor').close();
+    await refresh().catch(showError);
+  }
   catch (error) { $('#form-error').textContent = errorMessage(error); $('#form-error').hidden = false; }
   finally { $<HTMLButtonElement>('#submit-dialog').disabled = false; }
 });
@@ -1300,3 +1619,32 @@ $('#download-plan').onclick = () => {
   const link = document.createElement('a'); link.href = url; link.download = `dama-${lastPlan.serviceId}-plan.json`; link.click(); URL.revokeObjectURL(url);
 };
 refresh().catch(showError);
+
+// Do not replace open forms, steal keyboard focus or poll idle workspaces.
+async function watchDeployments() {
+  const pending = state.buildJobs.some(job => job.status === 'queued' || job.status === 'running');
+  const active = state.buildJobs.some(job => job.active);
+  const visible = () => !document.hidden && !document.querySelector('dialog[open]') &&
+    (view === 'overview' || (view === 'projects' && (!detailId || tab !== '설정')) || view === 'services');
+  if ((pending || active) && visible()) {
+    const version = refreshVersion;
+    try {
+      const next = await request<Snapshot>('/api/state');
+      if (version === refreshVersion && visible()) {
+        const focused = document.activeElement;
+        const index = [...$('#content').querySelectorAll('button')].findIndex(el=>el===focused);
+        state = next;
+        render();
+        if (index >= 0) $('#content').querySelectorAll('button')[index]?.focus({preventScroll:true});
+      }
+    } catch (error) {
+      if (visible() && version === refreshVersion) {
+        for (const job of state.buildJobs) job.checkedAt = null;
+        render();
+        showError(error);
+      }
+    }
+  }
+  setTimeout(watchDeployments, pending ? 5000 : 30000);
+}
+setTimeout(watchDeployments, 5000);

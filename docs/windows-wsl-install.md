@@ -70,7 +70,7 @@ Dama는 대상 드라이브의 여유 공간을 확인하고 서비스를 잠시
 
 기존 설치를 소유한 Windows 계정에서 Setup을 열고 아래 두 옵션 중 하나를 선택한다. Windows에서 Dama 프로그램을 먼저 제거했더라도 보존된 설치 데이터가 있으면 같은 화면이 표시된다.
 
-- **Reinstall and reuse existing projects, settings, and storage**는 Dama 실행 파일을 교체하고 기존 WSL 디스크의 프로젝트, 설정, Docker 볼륨과 Forgejo 저장소를 계속 사용한다.
+- **Back up and upgrade, keeping projects, settings, and storage**가 기본값이다. WSL 내부 `/var/backups/dama/`에 DB와 Git 키, 설정을 보관하고 Dama 실행 파일을 교체하고 기존 WSL 디스크의 프로젝트, 설정, Docker 볼륨과 Forgejo 저장소를 계속 사용한다.
 - **Install fresh after backing up existing data**는 입력한 폴더에 기존 WSL 디스크와 설치 설정을 백업한다. 백업이 성공하면 기존 Dama 배포판을 제거하고 새 배포판을 설치한다. 백업에 실패하면 기존 배포판을 보존한다. WSL 디스크 밖에 직접 지정한 저장 경로의 파일은 기존 위치에 남는다.
 
 새로 설치하다 중단되면 설치 화면에서 `fresh-install.log`를 열 수 있다. 이 로그는 `%LOCALAPPDATA%\Dama`에 저장되며 중단된 단계와 WSL 오류 코드를 기록한다.

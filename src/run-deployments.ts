@@ -1,7 +1,9 @@
+import { existsSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { cleanRetired, previewCleanup } from './storage.js';
 import { createStore } from './store.js';
-import { deployNext, recoverDeployment, restoreAtStartup, waitForDeploymentDependencies } from './deploy-worker.js';
+import { sampleHealth, deployNext, recoverDeployment, restoreAtStartup, waitForDeploymentDependencies } from './deploy-worker.js';
 import { configuredDeploymentDomain } from './routing.js';
 import { nginxUpstreamsPath } from './nginx-sites.js';
 
@@ -24,6 +26,9 @@ async function main(): Promise<void> {
     dashboardPort: probe.protocol === 'https:' ? Number(process.env.PORT ?? 3100) : undefined };
   const store = createStore(resolve(process.env.DAMA_DB ?? 'data/dama.sqlite'));
   let stopping = false;
+  let maintenance: Promise<void> | undefined;
+  let monitor: Promise<Set<string> | void> | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { stopping = true; });
   try {
     if (mode === '--recover') {
@@ -34,10 +39,38 @@ async function main(): Promise<void> {
     if (watching && !await waitForDeploymentDependencies(config, () => stopping)) return;
     if (mode === '--boot-watch') {
       await restoreAtStartup(store, config);
+      if (process.env.INVOCATION_ID && !stopping) {
+        const ready = resolve(process.env.DAMA_DB ?? 'data/dama.sqlite') + '.worker-ready';
+        const temporary = ready + '.' + process.env.INVOCATION_ID;
+        writeFileSync(temporary, process.env.INVOCATION_ID, { flag: 'wx', mode: 0o600 });
+        renameSync(temporary, ready);
+      }
       console.log('기존 배포 확인 완료');
       if (stopping) return;
     }
+    while (existsSync('/var/run/dama-upgrade')) {
+      if (stopping) return;
+      await delay(500);
+    }
+    let retryAfter = Date.now() + 60_000;
+    if (watching) {
+      const poll = () => {
+        if (!maintenance && !stopping && store.claimCleanup()) {
+          maintenance = previewCleanup(store).then(async items => {
+            if (items.length && !stopping && store.cleanupEnabled()) await cleanRetired(store,items.map(item=>item.id));
+          }).catch(() => console.error('중지된 컨테이너 자동 정리 실패')).finally(() => { maintenance = undefined; });
+        }
+        if (!monitor && !stopping) monitor = sampleHealth(store, config.probeOrigin)
+          .catch(() => console.error('배포 상태 기록 실패')).finally(() => { monitor = undefined; });
+      };
+      poll();
+      timer = setInterval(poll, 60000);
+    }
     do {
+      if (mode === '--boot-watch' && Date.now() >= retryAfter) {
+        retryAfter = Date.now() + 60_000;
+        await restoreAtStartup(store, config, 'retry');
+      }
       try {
         if (!await deployNext(store, config)) {
           if (mode === '--once') console.log('대기 중인 빌드가 없습니다.');
@@ -49,6 +82,8 @@ async function main(): Promise<void> {
       }
     } while (watching && !stopping);
   } finally {
+    clearInterval(timer);
+    await Promise.all([monitor,maintenance]);
     store.close();
   }
 }

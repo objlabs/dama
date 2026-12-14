@@ -1,0 +1,32 @@
+/var/log/dama-nginx/access.log {
+    daily
+    rotate 7
+    maxage 7
+    maxsize 20M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 www-data adm
+    postrotate
+        if systemctl is-active --quiet nginx.service; then
+            /usr/sbin/nginx -s reopen
+        fi
+    endscript
+}
+/var/log/dama-nginx/error.log {
+    daily
+    rotate 14
+    maxage 14
+    maxsize 20M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 www-data adm
+    postrotate
+        if systemctl is-active --quiet nginx.service; then
+            /usr/sbin/nginx -s reopen
+        fi
+    endscript
+}

@@ -1,4 +1,11 @@
+x-bounded-logs: &bounded-logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 services:
+  postgres:
+    logging: *bounded-logs
   minio:
     # The original MinIO registry stopped serving this release. Pin the mirrored multi-platform manifest.
     image: docker.io/dappros/minio:RELEASE.2025-09-07T16-13-09Z@sha256:624bad2fe79a8613aa3c5c9b765ebcab365080b8445cf1b05c357cc7753725f0
@@ -16,6 +23,7 @@ services:
       timeout: 3s
       retries: 12
     restart: unless-stopped
+    logging: *bounded-logs
   redis:
     image: redis:7.4-alpine
     entrypoint: [/bin/sh, -ec]
@@ -32,6 +40,7 @@ services:
       - redis-data:/data
     networks: [database]
     restart: unless-stopped
+    logging: *bounded-logs
 volumes:
   minio-data:
   redis-data:

@@ -1,22 +1,32 @@
 #!/bin/bash
-set -euo pipefail
-[[ "${3:-/}" == / ]] || { echo 'Install Dama on the current startup volume.' >&2; exit 1; }
-label=com.objlabs.dama
-plist="/Library/LaunchDaemons/$label.plist"
-app=/Applications/Dama.app
-account=$(/usr/bin/stat -f '%Su' /dev/console)
-[[ "$account" != root && "$account" != loginwindow && -n "$account" ]] || {
-    echo 'Sign in to the Mac account that should own Dama and run the installer.' >&2; exit 1;
+source "$(dirname "$0")/upgrade.sh" || exit 1
+backup=$(cat "$hold/backup")
+[[ "$backup" =~ ^/var/db/dama-upgrade\.[a-zA-Z0-9]+$ && -d "$backup" ]]
+account=$(cat "$backup/account")
+user_home=$(cat "$backup/home")
+data="$user_home/Library/Application Support/Dama/data"
+started=false
+rollback() {
+    echo "Dama failed to start. Restoring from $backup" >&2
+    if loaded; then stop_service; fi
+    if "$started"; then
+        for name in "${files[@]}"; do
+            as_owner /bin/rm -f "$data/$name"
+            if [[ -f "$backup/$name" ]]; then
+                as_owner /bin/bash -c 'umask 077; cat > "$1"' bash "$data/$name" < "$backup/$name"
+            fi
+        done
+    fi
+    if [[ -d "$app" ]]; then mv "$app" "$backup/failed.app"; fi
+    if [[ -d "$backup/Dama.app" ]]; then /usr/bin/ditto "$backup/Dama.app" "$app"; fi
+    rm -f "$plist"
+    if [[ -f "$backup/service.plist" ]]; then cp -p "$backup/service.plist" "$plist"; fi
+    restart_previous
+    rm "$hold/backup"
+    rmdir "$hold"
 }
-user_home=$(/usr/bin/dscl . -read "/Users/$account" NFSHomeDirectory | /usr/bin/sed 's/^NFSHomeDirectory: //')
-[[ "$user_home" == /* && -d "$user_home" ]] || exit 1
-if [[ -f "$plist" ]]; then
-    existing=$(/usr/libexec/PlistBuddy -c 'Print :UserName' "$plist")
-    [[ "$account" == "$existing" ]] || { echo 'Update Dama from the account that originally installed it.' >&2; exit 1; }
-fi
-work=$(/usr/bin/mktemp -d /private/tmp/dama-install.XXXXXX)
-trap '/bin/rm -rf "$work"' EXIT
-tmp="$work/$label.plist"
+trap rollback EXIT
+tmp="$backup/$label.plist"
 /usr/bin/plutil -create xml1 "$tmp"
 /usr/bin/plutil -insert Label -string "$label" "$tmp"
 /usr/bin/plutil -insert UserName -string "$account" "$tmp"
@@ -27,10 +37,22 @@ tmp="$work/$label.plist"
 /usr/bin/plutil -insert KeepAlive -bool YES "$tmp"
 /usr/bin/plutil -insert ThrottleInterval -integer 10 "$tmp"
 /usr/bin/plutil -lint "$tmp"
-was_disabled=$(/bin/launchctl print-disabled system | /usr/bin/grep -F "\"$label\" => disabled" || true)
-if /bin/launchctl print "system/$label" >/dev/null 2>&1; then /bin/launchctl bootout "system/$label"; fi
+overrides=$(/bin/launchctl print-disabled system)
 /usr/bin/install -m 0644 -o root -g wheel "$tmp" "$plist"
-if [[ -z "$was_disabled" ]]; then
-    /bin/launchctl enable "system/$label"
+if ! grep -Fq "\"$label\" => disabled" <<< "$overrides"; then
+    if /usr/sbin/lsof -nP -iTCP:3100 -sTCP:LISTEN >/dev/null; then exit 1; fi
+    started=true
     /bin/launchctl bootstrap system "$plist"
+    ready=false
+    for ((i=0; i<30; i++)); do
+        if [[ "$(/usr/bin/curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:3100/api/health)" == '{"ok":true,"mode":"local-development"}' ]] && loaded; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    "$ready"
 fi
+rm "$hold/backup"
+rmdir "$hold"
+trap - EXIT

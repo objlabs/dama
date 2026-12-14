@@ -26,6 +26,8 @@ UninstPage instfiles
 
 Function .onInit
     StrCpy $SetupAction "Install"
+    IfFileExists "$LOCALAPPDATA\Dama\setup\installed" 0 +2
+    StrCpy $SetupAction "Reuse"
 FunctionEnd
 
 Function ExistingDamaPage
@@ -36,9 +38,9 @@ Function ExistingDamaPage
     ${If} $0 == error
         Abort
     ${EndIf}
-    ${NSD_CreateLabel} 0 0 100% 26u "Dama is already installed. Choose how to reinstall it:"
+    ${NSD_CreateLabel} 0 0 100% 26u "Upgrade Dama to ${DAMA_VERSION}. Choose how to handle existing data."
     Pop $0
-    ${NSD_CreateRadioButton} 0 28u 100% 25u "Reinstall and reuse existing projects, settings, and storage"
+    ${NSD_CreateRadioButton} 0 28u 100% 25u "Back up and upgrade, keeping projects, settings, and storage"
     Pop $0
     ${NSD_Check} $0
     ${NSD_CreateRadioButton} 0 60u 100% 25u "Install fresh after backing up existing data"

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-export const schemaVersion = 15;
+export const schemaVersion = 16;
 
 export function migrateDatabase(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE');
@@ -165,6 +165,35 @@ export function migrateDatabase(db: DatabaseSync): void {
     if (version < 15) db.exec(`
       ALTER TABLE installer_releases ADD COLUMN externalSharing INTEGER NOT NULL DEFAULT 0
         CHECK(externalSharing IN (0,1) AND (externalSharing = 0 OR status = 'published'));
+    `);
+    if (version < 16) db.exec(`
+      CREATE TABLE IF NOT EXISTS git_accounts (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, origin TEXT NOT NULL,
+        username TEXT NOT NULL, ciphertext TEXT NOT NULL, UNIQUE(origin,username)
+      );
+      CREATE TABLE IF NOT EXISTS project_accounts (
+        projectId TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        accountId TEXT NOT NULL REFERENCES git_accounts(id) ON DELETE RESTRICT
+      );
+      CREATE TABLE IF NOT EXISTS project_variables (
+        projectId TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        environment TEXT NOT NULL CHECK(environment IN ('dev','test','release')),
+        name TEXT NOT NULL, ciphertext TEXT NOT NULL, PRIMARY KEY(projectId, environment, name)
+      );
+      CREATE TABLE IF NOT EXISTS deployment_progress (
+        jobId TEXT PRIMARY KEY REFERENCES build_jobs(id) ON DELETE CASCADE,
+        phase TEXT NOT NULL, updatedAt TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runtime_health (
+        jobId TEXT PRIMARY KEY REFERENCES build_jobs(id) ON DELETE CASCADE,
+        status TEXT NOT NULL, checkedAt TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cleanup_policy (
+        id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, lastRun INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS log_policy (
+        id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL, untilTime INTEGER
+      );
     `);
     db.exec(`PRAGMA user_version = ${schemaVersion}`);
     db.exec('COMMIT');

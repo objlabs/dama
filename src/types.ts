@@ -24,7 +24,8 @@ export type NginxState = {
 };
 export interface GitAuth { provider: GitProvider; username: string; token: string }
 export type GitAuthSummary = Omit<GitAuth, 'token'>;
-export type ProjectView = Project & Address & { gitAuth: GitAuthSummary | null };
+export interface GitAccount extends GitAuthSummary { id: string; origin: string }
+export type ProjectView = Project & Address & { variables?: {environment: DeployEnvironment; name: string}[]; accountId?: string; gitAuth: GitAuthSummary | null };
 export type PortClass = 'web' | 'api';
 export type DeployEnvironment = 'dev' | 'test' | 'release';
 export type ProjectDeployEnvironment = DeployEnvironment;
@@ -78,11 +79,15 @@ export type BuildStatus = 'queued' | 'running' | 'deployed' | 'failed';
 export interface BuildJobSummary {
   id: string; serviceId: string; commitSha: string; createdAt: string;
   status: BuildStatus; active: number; error: string | null;
+  phase?: string | null;
+  health?: string | null;
+  checkedAt?: string | null;
   evidence?: BuildEvidence | null;
   hostPort?: number | null;
   projectDeploymentId?: string | null;
 }
 export interface ProjectDeploymentStep {
+  phase?: string | null;
   jobId: string;
   name: string;
   address: string;
@@ -106,6 +111,7 @@ export interface ProjectDeploymentPreview {
   steps: Pick<ProjectDeploymentStep, 'name' | 'address'>[];
 }
 export interface Release {
+  offline?: boolean;
   projectId: string; routeSegment: string; upstreamPort: number;
   deploymentId: string; container: string; healthPath: string; image: string;
   stripPrefix?: boolean;
@@ -146,6 +152,7 @@ export interface DeploymentPlan {
   watchPaths: string[]; requirements: string[];
   settings?: ServiceDeployment;
   execution?: ComposeExecution;
+  rollback?: { jobId: string; image: string; replaces: string };
   promotion?: { jobId: string; image: string };
 }
 export type InstallerAsset = {

@@ -38,7 +38,7 @@ export function projectInput(body: JsonObject): ProjectInput {
   if (domain && !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(domain)) fail('도메인에는 프로토콜·포트·경로 없이 호스트명만 입력하세요.');
   return {
     name: text(body.name, '프로젝트 이름', 80),
-    kind: choice(body.kind, ['app', 'mcp'], '프로젝트 유형'),
+    kind: choice(body.kind === undefined ? 'app' : body.kind, ['app', 'mcp'], '프로젝트 유형'),
     repository: url(body.repository, '저장소', true),
     branch: text(body.branch ?? 'main', '브랜치', 200),
     domain

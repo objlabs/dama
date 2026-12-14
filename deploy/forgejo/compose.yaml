@@ -1,8 +1,14 @@
+x-bounded-logs: &bounded-logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 name: dama-forgejo
 services:
   forgejo:
     image: codeberg.org/forgejo/forgejo:17.0.2
     restart: unless-stopped
+    logging: *bounded-logs
     environment:
       USER_UID: ${DAMA_FORGEJO_UID}
       USER_GID: ${DAMA_FORGEJO_GID}

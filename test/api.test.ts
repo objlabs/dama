@@ -720,3 +720,81 @@ test('the local deployment domain is optional, persists, and updates existing pr
   assert.equal(store.getService(service.id).defaultUrl, '');
   assert.equal(store.getService(service.id).basePath, `/${p.id}/api`);
 });
+
+test('optional repository, shared Git credentials, failed rotation and explicit unlink preserve project data', async t => {
+  const { api, store, database } = await setup(t);
+  const plain = await api<ProjectView>('/api/projects','POST',{name:'Plain'});
+  assert.equal(plain.status,201);
+  assert.equal(plain.body.repository,'');
+  const real = globalThis.fetch;
+  let login = 'dama-user';
+  t.mock.method(globalThis,'fetch', async (input: string, options: RequestInit) => {
+    if (!input.startsWith('https://api.github.com/')) return real(input,options);
+    assert.equal(options.redirect,'error');
+    if (new Headers(options.headers).get('Authorization') === 'Bearer expired') return new Response(null,{status:401});
+    return Response.json(input.endsWith('/user') ? {login} : [{full_name:'org/demo', default_branch:'trunk',private:true}]);
+  });
+  const token = 'unique-test-pat';
+  const created = await api<{id:string}>('/api/git-accounts','POST',{provider:'github',token});
+  assert.equal(created.status,201);
+  assert.ok(!JSON.stringify(created).includes(token));
+  const accountId = created.body.id;
+  const path = '/api/git-accounts/'+accountId;
+  const repo = 'https://github.com/org/demo.git';
+  const repos = await api<{cloneUrl:string;branch:string}[]>(path+'/repositories');
+  assert.equal(repos.body[0].cloneUrl,repo);
+  assert.equal(repos.body[0].branch,'trunk');
+  const link = '/api/projects/'+plain.body.id+'/repository';
+  const connected = {accountId,repository:repo,branch:'trunk'};
+  assert.equal((await api(link,'PUT',connected)).status,200);
+  const second = await api<ProjectView>('/api/projects','POST',{name:'Second',...connected});
+  assert.equal(second.body.accountId,accountId);
+  assert.equal((await api(path,'DELETE')).status,409);
+  assert.equal((await api(link,'PUT',{accountId,repository:'https://github.com.example.org/org/demo'})).status,400);
+  assert.equal((await api(path,'PUT',{provider:'github',token:'expired'})).status,422);
+  login='wrong';
+  assert.equal((await api(path,'PUT',{provider:'github',token:'different'})).status,409);
+  assert.equal(store.getGitAuth(plain.body.id,repo)?.token,token);
+  login='dama-user';
+  assert.equal((await api(path,'PUT',{provider:'github',token:'next-token'})).status,200);
+  const reopened = createStore(database);
+  try {
+    for (const id of [plain.body.id,second.body.id]) assert.equal(reopened.getGitAuth(id,repo)?.token,'next-token');
+    assert.equal(reopened.getGitAuth(second.body.id,repo+'x'),undefined);
+    assert.ok(!JSON.stringify(reopened.snapshot()).includes('next-token'));
+  } finally { reopened.close(); }
+  for (const id of [plain.body.id,second.body.id])
+    assert.equal((await api('/api/projects/'+id+'/repository','PUT',{repository:''})).status,200);
+  assert.equal((await api(path,'DELETE')).status,200);
+  assert.equal(store.getGitAuth(plain.body.id,repo),undefined);
+});
+
+test('bounded log policy persists and debug expires without modifying existing jobs', async t => {
+  const { api, store, database } = await setup(t);
+  assert.equal(store.logMode(),'economy');
+  assert.equal((await api('/api/settings/logs','PUT',{mode:'unlimited'})).status,400);
+  assert.equal((await api('/api/settings/logs','PUT',{mode:'standard'})).status,200);
+  const reopened = createStore(database);
+  try { assert.equal(reopened.logMode(),'standard'); } finally { reopened.close(); }
+  store.setLogMode('debug');
+  assert.equal(store.logMode(),'debug');
+  const later=Date.now()+3601000;
+  t.mock.method(Date,'now',()=>later);
+  assert.equal(store.logMode(),'economy');
+});
+
+test('project variables are scoped to the selected runtime, redact values and prevent accidental repository transfers', async t => {
+  const { api, store } = await setup(t);
+  const item = store.createProject(project);
+  const base = '/api/projects/'+item.id;
+  const path = base+'/variables/test/';
+  const value = 'private-runtime-value';
+  assert.equal((await api(path+'PATH','PUT',{value})).status,400);
+  assert.equal((await api(path+'APP_SECRET','PUT',{value})).status,200);
+  assert.deepEqual(store.runtimeVariables(item.id,'test'),{APP_SECRET:value});
+  assert.deepEqual(store.runtimeVariables(item.id,'release'),{});
+  assert.ok(!JSON.stringify((await api('/api/state')).body).includes(value));
+  assert.equal((await api(base+'/repository','PUT',{repository:'https://github.com/other/app'})).status,409);
+  assert.equal((await api(path+'APP_SECRET','DELETE')).status,200);
+  assert.deepEqual(store.runtimeVariables(item.id,'test'),{});
+});

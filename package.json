@@ -1,6 +1,6 @@
 {
   "name": "dama",
-  "version": "0.1.26",
+  "version": "0.2.0",
   "private": true,
   "description": "Self-hosted application and MCP operations control plane",
   "type": "module",

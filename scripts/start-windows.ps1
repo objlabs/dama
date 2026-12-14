@@ -54,9 +54,14 @@ function Test-DamaHttps {
     }
 }
 
+$lastWarning = ''
 $child = $null
 $lastAddress = ''
-Start-Transcript -Path (Join-Path $stateDirectory 'runtime.log') -Append | Out-Null
+$transcriptFile = Join-Path $stateDirectory 'runtime.log'
+if ((Test-Path -LiteralPath $transcriptFile -PathType Leaf) -and (Get-Item -LiteralPath $transcriptFile).Length -ge 10MB) {
+    Move-Item -LiteralPath $transcriptFile -Destination "$transcriptFile.1" -Force
+}
+Start-Transcript -Path $transcriptFile -Append | Out-Null
 try {
     Write-RuntimeStatus -Ready $false -Message 'Waiting for installation'
     while (-not (Test-Path -LiteralPath (Join-Path $stateDirectory 'installed'))) { Start-Sleep -Seconds 10 }
@@ -90,10 +95,14 @@ try {
             if ($deploymentDomain -notmatch '^(?:[a-z0-9-]+\.)+[a-z0-9-]+$') { throw 'The installed deployment domain is invalid.' }
             Test-DamaHttps -Domain $deploymentDomain
             Write-RuntimeStatus -Ready $true -Message 'Services and Windows HTTPS forwarding verified' -Address $address
+            $lastWarning = ''
             Start-Sleep -Seconds 30
         } catch {
             Write-RuntimeStatus -Ready $false -Message $_.Exception.Message
-            Write-Warning $_.Exception.Message
+            if ($lastWarning -ne $_.Exception.Message) {
+                $lastWarning = $_.Exception.Message
+                Write-Warning $lastWarning
+            }
             $lastAddress = ''
             Start-Sleep -Seconds 10
         }

@@ -205,6 +205,7 @@ async function writeInclude(path: string, content: string): Promise<void> {
 }
 
 function routeFiles(config: WorkerConfig, releases: ActiveRelease[]) {
+  releases = releases.filter(route => !route.offline);
   const files = [{ path: config.include, content: includeText(releases, config.dashboardPort) }];
   if (config.upstreams) files.push({ path: config.upstreams, content: upstreamsText(releases) });
   return files;
@@ -233,6 +234,31 @@ async function removeCandidate(id: string): Promise<void> {
   await command('docker', ['rm', '-f', ...owned.split(/\s+/)]);
 }
 
+async function probeHealth(release: ActiveRelease, origin: string) {
+  if (release.offline) return 'failed';
+  try {
+    const response = await fetch(origin + release.healthPath, {
+      signal: AbortSignal.timeout(3000), redirect: 'manual', headers: { 'Cache-Control': 'no-cache' }
+    });
+    await response.body?.cancel();
+    if (response.headers.get('X-Dama-Deployment') === release.deploymentId) return response.ok ? 'ok' : 'failed';
+  } catch { /* A network failure cannot establish application health. */ }
+  return 'unknown';
+}
+
+export async function sampleHealth(store: Store, origin: string) {
+  const releases = store.activeReleases();
+  const healthy = new Set<string>();
+  for (let i = 0; i < releases.length; i += 5) {
+    await Promise.all(releases.slice(i, i + 5).map(async release => {
+      const status = await probeHealth(release, origin);
+      store.recordHealth(release.deploymentId, status);
+      if (status === 'ok') healthy.add(release.deploymentId);
+    }));
+  }
+  return healthy;
+}
+
 export async function deployNext(store: Store, config: WorkerConfig): Promise<boolean> {
   const job = store.claimBuild();
   if (!job) return false;
@@ -244,14 +270,19 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
   let before: { path: string; content: string }[] = [];
   let installed = false;
   let attemptedRun = false;
+  let healthy = new Set<string>();
   let candidates: ActiveRelease[] = staged;
   let phase = '배포 설정';
+  const enter = (step: string) => {
+    phase = step;
+    store.recordPhase(job.id, step);
+  };
   try {
     const plan = savedPlan(store, job);
     const routes = store.activeReleases();
     before = await Promise.all(routeFiles(config, routes).map(async ({ path, content }) => {
       const current = await readInclude(path);
-      const legacy = config.dashboardPort !== undefined && path === config.include ? includeText(routes) : content;
+      const legacy = config.dashboardPort !== undefined && path === config.include ? includeText(routes.filter(route => !route.offline)) : content;
       if (current !== content && current !== legacy && !(legacy === includeHeader && current === '')) {
         throw new Error('Dama include가 데이터베이스의 활성 배포와 일치하지 않습니다.');
       }
@@ -267,12 +298,18 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     nginxLocations([...existing, ...staged, { ...plan.nginxRoute, upstreamPort: 1024 }]);
 
     let image: string;
-    if (plan.promotion) {
-      phase = 'test 이미지 확인';
+    if (plan.rollback) {
+      enter('복구 이미지 확인');
+      if (!routes.some(r => r.serviceId === job.serviceId && r.deploymentId === plan.rollback!.replaces))
+        throw new DeploymentRuntimeError('현재 운영 버전이 변경되었습니다. 복구할 버전을 다시 선택하세요.');
+      image = await command('docker', ['image', 'inspect', '--format', '{{.Id}}', plan.rollback.image]).catch(() => '');
+      if (image !== plan.rollback.image) throw new DeploymentRuntimeError('기존 이미지가 없어 복구할 수 없습니다.');
+    } else if (plan.promotion) {
+      enter('test 이미지 확인');
       image = await command('docker', ['image', 'inspect', '--format', '{{.Id}}', plan.promotion.image]);
       if (image !== plan.promotion.image) throw new Error('test에서 검증한 이미지가 없습니다.');
     } else {
-      phase = 'Git 체크아웃';
+      enter('Git 체크아웃');
       log(phase);
       checkout = await realpath(await mkdtemp(join(tmpdir(), 'dama-build-')));
       await command('git', ['init', '--quiet', '--template='], checkout);
@@ -281,7 +318,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
       await command('git', ['-c', 'core.hooksPath=/dev/null', 'checkout', '--quiet', '--detach', sha], checkout);
       await rm(join(checkout, '.git'), { recursive: true });
       const buildArgs = plan.build.argv.slice(1);
-      phase = '빌드 설정 확인';
+      enter('빌드 설정 확인');
       const fileArg = buildArgs.indexOf('--file') + 1;
       try {
         await withinCheckout(checkout, buildArgs[fileArg], false);
@@ -311,7 +348,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
         buildArgs.splice(buildArgs.length - 1, 0, ...configured);
       }
 
-      phase = 'Docker 빌드';
+      enter('Docker 빌드');
       log(phase);
       await command('docker', buildArgs, checkout, 900_000);
       const tag = buildArgs[buildArgs.indexOf('--tag') + 1];
@@ -322,17 +359,19 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     store.recordEvidence(job.id, evidence);
 
     const settings = plan.settings;
-    phase = 'PostgreSQL 연결 확인';
+    enter('PostgreSQL 연결 확인');
     const dbRef = settings?.databaseRef;
     const managed = dbRef && settings
       ? sharedRuntime(store, dbRef, plan.projectId, settings.environment, 'postgres') : undefined;
     const database = managed?.database ?? (dbRef && settings
       ? await databaseRuntime(dbRef, settings.environment, settings.migration.length > 0) : undefined);
-    const runtimeEnv: Record<string, string> = { ...plan.execution?.environment, ...(database ? { DATABASE_URL: database.runtimeUrl } : {}) };
+    enter('앱 환경 변수 확인');
+    const runtimeEnv: Record<string, string> = { ...plan.execution?.environment,
+      ...store.runtimeVariables(plan.projectId, settings?.environment ?? 'dev'), ...(database ? { DATABASE_URL: database.runtimeUrl } : {}) };
     if (settings) {
       for (const [ref, kind] of [[settings.storageRef, 'minio'], [settings.redisRef, 'redis']] as const) {
         if (!ref) continue;
-        phase = kind === 'minio' ? 'MinIO 연결 확인' : 'Redis 연결 확인';
+        enter(kind === 'minio' ? 'MinIO 연결 확인' : 'Redis 연결 확인');
         const binding = sharedRuntime(store, ref, plan.projectId, settings.environment, kind);
         if (!binding?.variables) throw new Error('선택한 공용 자원 연결을 찾지 못했습니다.');
         Object.assign(runtimeEnv, binding.variables);
@@ -342,7 +381,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     const projectLinks = groupId ? plan.execution?.projectNetwork : undefined;
     let projectNetwork: string | undefined;
     if (projectLinks && settings) {
-      phase = '프로젝트 내부 연결';
+      enter('프로젝트 내부 연결');
       projectNetwork = await ensureProjectNetwork(plan.projectId, settings.environment);
       const dependencies = projectLinks.dependencies.map(name => {
         const dependency = staged.find(release => release.name === name);
@@ -365,7 +404,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
         '--entrypoint', entrypoint, image, ...parameters], undefined, 900_000, values);
     };
     if (settings?.migration.length && database?.migrationUrl) {
-      phase = 'DB 마이그레이션';
+      enter('DB 마이그레이션');
       log(phase);
       attemptedRun = true;
       let output: string;
@@ -376,7 +415,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
       store.recordEvidence(job.id, evidence);
     }
     if (settings?.environment === 'test' && settings.verification?.length) {
-      phase = 'test 검증';
+      enter('test 검증');
       attemptedRun = true;
       try { await oneOff('verification', settings.verification, runtimeEnv); }
       catch { throw new Error('test 이미지 검증이 실패했습니다.'); }
@@ -384,10 +423,13 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
       store.recordEvidence(job.id, evidence);
     }
 
-    phase = '컨테이너 시작';
+    enter('컨테이너 시작');
     log(phase);
     const container = `dama-release-${job.id}`;
     const args = plan.run.argv.slice(1, -1);
+    const mode = store.logMode();
+    args.push('--log-driver', 'json-file', '--log-opt', 'max-size=' + (mode === 'standard' ? '20m' : mode === 'debug' ? '50m' : '10m'),
+      '--log-opt', 'max-file=3');
     args[args.indexOf('--name') + 1] = container;
     const publishIndex = args.indexOf('--publish') + 1;
     const portHint = plan.discoverPort.argv.at(-1)!;
@@ -432,7 +474,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
       throw new DeploymentRuntimeError(stopped ?? `호스트 포트 ${expectedPort}와 컨테이너 포트 ${containerPort} 연결을 확인할 수 없습니다.`);
     }
     const upstreamPort = expectedPort;
-    phase = '컨테이너 상태 확인';
+    enter('컨테이너 상태 확인');
     log(phase);
     const appRoute = await discoverAppRoute(`http://127.0.0.1:${upstreamPort}`, plan, container);
 
@@ -442,11 +484,12 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     candidates = [...staged, { ...release, serviceId: job.serviceId }];
     store.recordCandidate(job.id, release);
     if (groupId && store.hasQueuedProjectSteps(groupId)) {
+      enter('프로젝트 전환 대기');
       store.finishBuild(job.id, { release });
       log('서비스 준비 완료 · 프로젝트 전환 대기');
       return true;
     }
-    phase = 'Nginx 전환';
+    enter('Nginx 전환');
     log(phase);
     const next = [...existing, ...candidates].sort((a, b) => a.serviceId.localeCompare(b.serviceId));
     for (const site of store.nginxState().applied.filter(item => item.root)) {
@@ -459,6 +502,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
         throw new DeploymentRuntimeError(`${site.domain}의 웹이 이번 운영 배포에 포함되지 않았습니다. 기존 배포를 유지합니다.`);
       }
     }
+    healthy = await sampleHealth(store, config.probeOrigin);
     for (const { path, content } of before) {
       if (await readInclude(path) !== content) throw new Error('빌드 도중 Nginx include가 변경되었습니다.');
     }
@@ -466,7 +510,7 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
     installed = true;
     for (const { path, content } of files) await writeInclude(path, content);
     await nginx(config, true);
-    await Promise.all(next.map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
+    await Promise.all(next.filter(route => candidates.includes(route) || healthy.has(route.deploymentId)).map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
     store.finishBuild(job.id, { release });
     log('배포 완료');
     for (const previous of routes.filter(route => replacing.has(route.serviceId))) {
@@ -481,16 +525,19 @@ export async function deployNext(store: Store, config: WorkerConfig): Promise<bo
         for (const { path, content } of before) await writeInclude(path, content);
         await nginx(config, true);
         const previous = store.activeReleases();
-        await Promise.all(previous.map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
-        await Promise.all(candidates.filter(candidate => !previous.some(route => route.healthPath === candidate.healthPath))
+        await Promise.all(previous.filter(route => healthy.has(route.deploymentId)).map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
+        await Promise.all(candidates
           .map(candidate => waitForHttp(config.probeOrigin, candidate.healthPath, 10_000, candidate.deploymentId, true)));
       } catch (cause) {
+        store.recordPhase(job.id, '복원 미확인 · 워커 중지 후 --recover 필요');
         throw new Error('Nginx 복원을 확인하지 못했습니다. 워커를 중지한 상태에서 --recover로 복구하세요.', { cause });
       }
     }
+    const diagnostic = attemptedRun ? stoppedContainer(await containerState('dama-release-' + job.id)) : undefined;
     const cleanup = [...staged.map(route => route.deploymentId), ...(attemptedRun ? [job.id] : [])];
     for (const id of cleanup) await removeCandidate(id).catch(() => log('실패한 컨테이너 정리를 확인하세요.'));
-    store.finishBuild(job.id, { error: error instanceof DeploymentRuntimeError || error instanceof BuildConfigurationError ? error.message : `${phase} 실패` });
+    const message = error instanceof DeploymentRuntimeError || error instanceof BuildConfigurationError ? error.message : `${phase} 실패`;
+    store.finishBuild(job.id, { error: diagnostic && !message.includes(diagnostic) ? message + ' · ' + diagnostic : message });
     log(`${phase} 실패`);
     throw error;
   } finally {
@@ -505,9 +552,10 @@ export async function recoverDeployment(store: Store, config: WorkerConfig): Pro
   const candidate = store.runningCandidate(id);
   const group = store.projectDeploymentForBuild(id);
   const staged = group ? store.stagedProjectReleases(group) : [];
+  const healthy = await sampleHealth(store, config.probeOrigin);
   if (!await restoreRouteFiles(config, previous)) await nginx(config, true);
-  await Promise.all(previous.map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
-  await Promise.all([...staged, ...(candidate ? [candidate] : [])].filter(item => !previous.some(route => route.healthPath === item.healthPath))
+  await Promise.all(previous.filter(route => healthy.has(route.deploymentId)).map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
+  await Promise.all([...staged, ...(candidate ? [candidate] : [])]
     .map(item => waitForHttp(config.probeOrigin, item.healthPath, 10_000, item.deploymentId, true)));
   // Keep the candidate for inspection and for requests draining after the reload.
   store.finishBuild(id, { error: '중단된 배포 복구' });
@@ -529,8 +577,7 @@ async function inspectActiveRelease(release: ActiveRelease): Promise<ActiveRelea
   if (!container.State.Running || !Number.isInteger(port) || port < 1024 || port > 65535) {
     throw new Error(`실행 중인 컨테이너와 루프백 포트를 확인할 수 없습니다: ${release.container}`);
   }
-  await waitForHttp(`http://127.0.0.1:${port}`, release.upstreamHealthPath ?? release.healthPath, 30_000);
-  return { ...release, upstreamPort: port };
+  return { ...release, offline: false, upstreamPort: port };
 }
 
 async function restoreRouteFiles(config: WorkerConfig, releases: ActiveRelease[]): Promise<boolean> {
@@ -556,22 +603,44 @@ async function restoreRouteFiles(config: WorkerConfig, releases: ActiveRelease[]
   return true;
 }
 
-// Called at startup by the single worker service, after Docker and Nginx are reachable.
-export async function restoreAtStartup(store: Store, config: WorkerConfig): Promise<void> {
+// Only the single deployment worker may reconcile routes, between jobs.
+export async function restoreAtStartup(store: Store, config: WorkerConfig, mode: 'startup' | 'retry' = 'startup'): Promise<void> {
   const interrupted = store.runningBuildId();
   const active = store.activeReleases();
-  const refreshed = await Promise.all(active.map(inspectActiveRelease));
+  if (mode === 'retry' && (interrupted || !active.some(route => route.offline))) return;
+  const results = await Promise.allSettled(active.map(inspectActiveRelease));
+  if (results.some(result => result.status === 'rejected')) {
+    await command('docker', ['info', '--format', '{{.ServerVersion}}'], undefined, 5000);
+  }
+  const refreshed = results.map((result, i) => {
+    if (result.status === 'fulfilled') return result.value;
+    if (!active[i].offline) console.error('배포 경로 제외 · 컨테이너 검증 실패', active[i].deploymentId);
+    return { ...active[i], offline: true };
+  });
+  if (mode === 'retry') {
+    if (refreshed.every((route, i) => route.offline === active[i].offline && route.upstreamPort === active[i].upstreamPort)) return;
+    for (const { path, content } of routeFiles(config, active)) {
+      const current = await readInclude(path);
+      if (current !== content && !(current === '' && content === includeHeader)) {
+        throw new Error('자동 복구 중 Nginx include가 변경되었습니다.');
+      }
+    }
+  }
+  const healthy = await sampleHealth(store, config.probeOrigin);
   const changed = await restoreRouteFiles(config, refreshed);
   if (!refreshed.length && !interrupted && !changed) return;
   // A prior process may have updated the file without completing the reload.
   if (!changed) await nginx(config, true);
-  await Promise.all(refreshed.map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
+  await Promise.all(refreshed.filter(route => !route.offline && healthy.has(route.deploymentId)).map(route => waitForHttp(config.probeOrigin, route.healthPath, 10_000, route.deploymentId)));
   if (interrupted) {
     const candidate = store.runningCandidate(interrupted);
-    if (candidate && !refreshed.some(route => route.healthPath === candidate.healthPath)) {
-      await waitForHttp(config.probeOrigin, candidate.healthPath, 10_000, interrupted, true);
+    const group = store.projectDeploymentForBuild(interrupted);
+    const staged = group ? store.stagedProjectReleases(group) : [];
+    for (const item of [...staged, ...(candidate ? [candidate] : [])]) {
+      await waitForHttp(config.probeOrigin, item.healthPath, 10_000, item.deploymentId, true);
     }
   }
   store.refreshReleasePorts(refreshed);
+  await sampleHealth(store, config.probeOrigin);
   if (interrupted) store.finishBuild(interrupted, { error: '재시작 중 중단된 배포 복구' });
 }

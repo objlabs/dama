@@ -35,7 +35,7 @@ if [[ "$target" == macos || "$target" == all ]]; then
     mkdir -p "$app/Contents/MacOS" "$resources/bin" "$work/pkg-scripts"
     install -m 0755 deploy/installer/macos/Dama "$app/Contents/MacOS/Dama"
     install -m 0755 deploy/installer/macos/server deploy/installer/macos/manage-service "$resources/"
-    install -m 0755 deploy/installer/macos/postinstall "$work/pkg-scripts/"
+    install -m 0755 deploy/installer/macos/{preinstall,postinstall,upgrade.sh} "$work/pkg-scripts/"
     cp deploy/installer/macos/Info.plist "$app/Contents/"
     cp deploy/installer/macos/Dama.icns "$resources/"
     plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"

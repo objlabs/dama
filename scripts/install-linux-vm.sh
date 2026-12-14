@@ -7,7 +7,7 @@ usage() {
 Usage: sudo bash scripts/install-linux-vm.sh [options]
 
 Install Dama on a Debian or Ubuntu systemd VM.
-  --domain HOST         Public deployment hostname. Prompted if omitted.
+  --domain HOST         Public deployment hostname. Existing domain reused if omitted.
   --cert-dir PATH       Use fullchain.pem and privkey.pem from PATH
                         (default /etc/letsencrypt/live/HOST).
   --prebuilt DIR        Install a packaged Dama build from DIR.
@@ -69,11 +69,16 @@ done
 . /etc/os-release
 [[ "$ID" == debian || "$ID" == ubuntu ]] || fail 'Supported distributions are Debian and Ubuntu.'
 
-if "$nginx_admin_only" && [[ -r /etc/dama/dama.env ]]; then
+if ! "$nginx_admin_only" && [[ -L /opt/dama/current || -e /var/lib/dama/dama.sqlite || -e /etc/dama/dama.env ]]; then
+    reinstall=true
+    log 'Existing installation detected. Upgrade with data preservation.'
+fi
+if { "$nginx_admin_only" || "$reinstall"; } && [[ -r /etc/dama/dama.env ]]; then
     active_host=$(sed -n -E 's/^DAMA_DEPLOYMENT_DOMAIN=([A-Za-z0-9.-]+)$/\1/p' /etc/dama/dama.env)
     if [[ -z "$active_host" ]]; then
         active_host=$(sed -n -E 's!^DAMA_NGINX_PROBE=https://([A-Za-z0-9.-]+)/?$!\1!p' /etc/dama/dama.env)
     fi
+    if "$reinstall" && [[ -z "$active_host" ]]; then fail 'Installed domain missing. Check /etc/dama/dama.env.'; fi
     if [[ -n "$host" && -n "$active_host" && "${host,,}" != "${active_host,,}" ]]; then
         fail 'The supplied domain differs from the installed Nginx deployment domain.'
     fi
@@ -110,6 +115,7 @@ install_config() {
             fail "Existing configuration differs: $destination"
         return
     fi
+    if "${stopping:-false}"; then added+=("$destination"); fi
     install -m "$mode" -- "$source" "$destination"
 }
 
@@ -180,6 +186,7 @@ if [[ "$ID" == ubuntu ]] && ! docker compose version >/dev/null 2>&1; then
 fi
 [[ -x /usr/sbin/nginx ]] || packages+=(nginx)
 command -v git >/dev/null || packages+=(git)
+command -v logrotate >/dev/null || packages+=(logrotate)
 command -v curl >/dev/null || packages+=(curl)
 command -v xz >/dev/null || packages+=(xz-utils)
 command -v sudo >/dev/null || packages+=(sudo)
@@ -208,11 +215,10 @@ if "$reinstall"; then
     [[ -L /opt/dama/current && -f "$database" && -f /etc/dama/dama.env ]] || fail 'An installed release and database are required.'
     grep -Fx "DAMA_DB=$database" /etc/dama/dama.env >/dev/null || fail 'This installer cannot back up the configured database path.'
     previous_release=$(readlink -f /opt/dama/current)
-    [[ -f "$previous_release/dist/src/server.js" ]] || fail 'The installed release is missing.'
-    systemctl stop dama-worker.service dama.service
+    [[ -f "$previous_release/dist/src/server.js" && -f "$previous_release/dist/src/run-deployments.js" ]] || fail 'The installed release is missing.'
 fi
 for service in dama.service dama-worker.service; do
-    if systemctl is-active --quiet "$service"; then
+    if ! "$reinstall" && systemctl is-active --quiet "$service"; then
         fail "$service is already running. This installer is for initial setup."
     fi
 done
@@ -226,20 +232,26 @@ hosts_added=false
 start_attempted=false
 link_switched=false
 complete=false
+stopping=false
+held=false
+backup=
+was_active=()
+added=()
+state_files=("$database" "$database-wal" "$database-shm" "$database.git-key"
+    /etc/nginx/dama/routes.conf /etc/nginx/dama/service-upstreams.conf)
 cleanup() {
-    local result=$?
+    local result=$? file
     if ! "$complete"; then
         if "$start_attempted"; then
-            systemctl stop dama-worker.service dama.service || true
+            systemctl stop dama-worker.service dama.service || { log "Stop failed. Manual recovery required: $backup"; exit 1; }
         fi
         if "$reinstall" && "$link_switched"; then
             ln -s "$previous_release" "$release/rollback"
             mv -Tf "$release/rollback" /opt/dama/current
             if "$start_attempted"; then
-                for file in "$database" "$database-wal" "$database-shm"; do
-                    saved="$scratch/$(basename "$file")"
-                    if [[ -f "$saved" ]]; then
-                        cp -p -- "$saved" "$file"
+                for file in "${state_files[@]}"; do
+                    if [[ -f "$backup$file" ]]; then
+                        cp -p --remove-destination -- "$backup$file" "$file"
                     else
                         rm -f -- "$file"
                     fi
@@ -256,16 +268,26 @@ cleanup() {
                 systemctl reload nginx.service || true
             fi
         fi
+        if "$stopping"; then
+            if ((${#added[@]})); then rm -f -- "${added[@]}"; fi
+            systemctl daemon-reload
+            if "$start_attempted"; then /usr/sbin/nginx -t && systemctl reload nginx.service || exit 1; fi
+            if "$held"; then rmdir /var/run/dama-upgrade; fi
+            if ((${#was_active[@]})); then
+                systemctl start "${was_active[@]}"
+                for unit in "${was_active[@]}"; do systemctl is-active --quiet "$unit"; done
+            fi
+            if [[ " ${was_active[*]} " == *" dama.service "* ]]; then
+                curl -fsS --max-time 5 --retry 8 --retry-delay 1 --retry-connrefused http://127.0.0.1:3100/api/health >/dev/null
+            fi
+            log "Previous release selected. Backup: $backup"
+        fi
     fi
     rm -rf -- "$scratch"
     return "$result"
 }
 trap cleanup EXIT
-if "$reinstall"; then
-    for file in "$database" "$database-wal" "$database-shm"; do
-        if [[ -f "$file" ]]; then cp -p -- "$file" "$scratch/"; fi
-    done
-fi
+trap 'exit 1' INT TERM HUP
 
 log "Prepare Node.js $node_version and verify the build"
 install -d -m 0755 /opt/dama/runtime /opt/dama/releases
@@ -318,6 +340,59 @@ openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkend 0
 match=$(openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkhost "$host")
 [[ "$match" == *' does match certificate' ]] || fail "The certificate does not cover $host."
 
+release=$(mktemp -d /opt/dama/releases/release.XXXXXX)
+chmod 0755 "$release"
+cp -R -- "$scratch/build/dist" "$scratch/build/package.json" "$release/"
+chown -R root:root "$release"
+install -d -m 0755 "$release/deploy/database"
+for template in compose.yaml compose.host.yaml compose.shared.yaml; do
+    install -m 0644 "$source_dir/deploy/database/$template" "$release/deploy/database/$template"
+done
+install -D -m 0644 "$source_dir/deploy/forgejo/compose.yaml" "$release/deploy/forgejo/compose.yaml"
+chmod -R go-w "$release"
+if "$renew"; then
+    log 'Verify existing Certbot renewal'
+    certbot renew --cert-name "${cert_dir##*/}" --dry-run
+fi
+for entry in server run-deployments; do
+    "$node_root/bin/node" --check "$release/dist/src/$entry.js"
+done
+[[ -f "$release/dist/src/node_modules/yaml/package.json" && -f "$release/dist/public/index.html" ]] || fail 'Incomplete application assets.'
+if "$reinstall"; then
+    runuser -u dama -- "$node_root/bin/node" --experimental-sqlite --input-type=module -e '
+        import { DatabaseSync } from "node:sqlite";
+        const { schemaVersion } = await import(process.argv[1] + "/dist/src/migrations.js");
+        const db = new DatabaseSync(process.argv[2], { readOnly: true });
+        if (db.prepare("PRAGMA user_version").get().user_version > schemaVersion) throw Error("Database is newer than this upgrade");
+        db.close();
+    ' "$release" "$database"
+    install -d -m 0700 /var/backups/dama
+    backup=$(mktemp -d /var/backups/dama/upgrade.XXXXXX)
+    log "Upgrade backup: $backup"
+    printf '%s\n' "$previous_release" > "$backup/previous-release"
+    cp -a --parents /etc/dama/dama.env "$site" /etc/systemd/system/dama{,-worker}.service "$backup/"
+    for unit in dama.service dama-worker.service; do
+        if systemctl is-active --quiet "$unit"; then was_active+=("$unit"); fi
+    done
+    printf '%s\n' "${was_active[@]}" > "$backup/active"
+    mkdir /var/run/dama-upgrade
+    held=true
+    stopping=true
+    systemctl stop dama-worker.service dama.service
+    for file in "${state_files[@]}"; do
+        [[ ! -L "$file" ]] || fail "Unexpected symbolic link: $file"
+        if [[ -e "$file" ]]; then
+            [[ -f "$file" ]] || fail "Not a regular file: $file"
+            cp -p --parents -- "$file" "$backup/"
+        fi
+    done
+    runuser -u dama -- "$node_root/bin/node" --experimental-sqlite -e '
+        const db = new (require("node:sqlite").DatabaseSync)(process.argv[1], {readOnly:true});
+        if (db.prepare("PRAGMA quick_check").get().quick_check !== "ok") throw Error("Database integrity check failed");
+        db.close();
+    ' "$database"
+fi
+
 log 'Register Dama and verify service configuration'
 install -d -m 0755 /etc/dama /usr/local/libexec/dama /etc/systemd/system/nginx.service.d /var/www/dama-acme
 install -d -o dama -g dama -m 0755 /etc/nginx/dama
@@ -338,16 +413,6 @@ install_config 0440 "$templates/dama-nginx.sudoers" /etc/sudoers.d/dama-nginx
 install_nginx_admin
 install_config 0644 "$templates/nginx-after-dama.conf" /etc/systemd/system/nginx.service.d/after-dama.conf
 
-release=$(mktemp -d /opt/dama/releases/release.XXXXXX)
-chmod 0755 "$release"
-cp -R -- "$scratch/build/dist" "$scratch/build/package.json" "$release/"
-chown -R root:root "$release"
-install -d -m 0755 "$release/deploy/database"
-for template in compose.yaml compose.host.yaml compose.shared.yaml; do
-    install -m 0644 "$source_dir/deploy/database/$template" "$release/deploy/database/$template"
-done
-install -D -m 0644 "$source_dir/deploy/forgejo/compose.yaml" "$release/deploy/forgejo/compose.yaml"
-chmod -R go-w "$release"
 for unit in dama.service dama-worker.service; do
     sed -e 's|/opt/dama|/opt/dama/current|g' -e "s|/usr/bin/node|$node_root/bin/node|g" "$templates/$unit" > "$scratch/$unit"
     install_config 0644 "$scratch/$unit" "/etc/systemd/system/$unit"
@@ -360,6 +425,8 @@ link_switched=true
 sed -e "s|@DOMAIN@|$host|g" -e "s|@CERTIFICATE@|$cert_dir/fullchain.pem|" -e "s|@PRIVATE_KEY@|$cert_dir/privkey.pem|" \
     "$templates/dama-site.conf.example" > "$scratch/dama-apps.conf"
 [[ -e "$site" || -L "$site" ]] || site_added=true
+install -d -m 0750 -o root -g adm /var/log/dama-nginx
+install_config 0644 "$templates/dama-logrotate" /etc/logrotate.d/dama-nginx
 install_config 0644 "$scratch/dama-apps.conf" "$site"
 /usr/sbin/nginx -t
 systemctl daemon-reload
@@ -387,9 +454,7 @@ fi
 systemctl start dama-worker.service
 worker_ready=false
 for ((attempt=0; attempt<60; attempt++)); do
-    invocation=$(systemctl show -p InvocationID --value dama-worker.service)
-    if [[ -n "$invocation" && "$invocation" != 00000000000000000000000000000000 ]] &&
-        journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" | grep -F '기존 배포 확인 완료' >/dev/null; then
+    if bash "$source_dir/scripts/start-wsl-services.sh" --worker-ready; then
         worker_ready=true
         break
     fi
@@ -397,13 +462,10 @@ for ((attempt=0; attempt<60; attempt++)); do
 done
 "$worker_ready" || fail 'Worker is not ready. See journalctl -u dama-worker.service.'
 
-if "$renew"; then
-    log 'Verify existing Certbot renewal'
-    certbot renew --cert-name "${cert_dir##*/}" --dry-run
-fi
 enable_certbot_schedule
 
 systemctl enable docker.service dama.service nginx.service dama-worker.service
+if "$held"; then rmdir /var/run/dama-upgrade; fi
 complete=true
 printf '\nDashboard: http://127.0.0.1:3100\nDeployment host: https://%s\n' "$host"
 if "$renew"; then systemctl list-timers --all certbot.timer; fi

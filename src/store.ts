@@ -1,6 +1,7 @@
 import type { SupportedValueType } from 'node:sqlite';
 import type { ComposeExecution, ForgejoSettings, NginxSite, ProjectDeploymentService } from './types.js';
-import type { Project, ProjectInput, ProjectView, GitAuth, GitAuthSummary, Service, ServiceInput, ServiceRow, McpInput, McpServer, Binding, BindingInput, Activity, Snapshot, ResourceType, BuildJob, BuildJobSummary, ClaimedBuild, Release, BuildEvidence, DeploymentPlan, SharedResource, SharedKind, DeployEnvironment, ProjectDeployment, ProjectDeployEnvironment } from './types.js';
+import type { GitAccount, Project, ProjectInput, ProjectView, GitAuth, GitAuthSummary, Service, ServiceInput, ServiceRow, McpInput, McpServer, Binding, BindingInput, Activity, Snapshot, ResourceType, BuildJob, BuildJobSummary, ClaimedBuild, Release, BuildEvidence, DeploymentPlan, SharedResource, SharedKind, DeployEnvironment, ProjectDeployment, ProjectDeployEnvironment } from './types.js';
+import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { deploymentDomain, HttpError } from './validation.js';
@@ -83,9 +84,15 @@ export function createStore(path: string) {
     return row ? { provider: row.provider, username: row.username } : null;
   }
   function projectView(record: Project): ProjectView {
-    return { ...record, ...projectAddress(record.id, getDeploymentDomain()), gitAuth: authSummary(record.id) };
+    const variables = db.prepare('SELECT environment,name FROM project_variables WHERE projectId=? ORDER BY environment,name')
+      .all(record.id) as unknown as ProjectView['variables'];
+    const info = variables?.length ? { ...record, variables } : record;
+    const linked = linkedAccount(record.id);
+    if (linked) return { ...info, ...projectAddress(record.id, getDeploymentDomain()), accountId: linked.id,
+      gitAuth: { provider: linked.provider, username: linked.username } };
+    return { ...info, ...projectAddress(record.id, getDeploymentDomain()), gitAuth: authSummary(record.id) };
   }
-  const hasSecrets = () => Boolean(queryOne('SELECT id FROM shared_resources UNION ALL SELECT projectId FROM project_git_auth UNION ALL SELECT id FROM forgejo_settings WHERE ciphertext IS NOT NULL LIMIT 1'));
+  const hasSecrets = () => Boolean(queryOne('SELECT projectId FROM project_variables UNION ALL SELECT id FROM git_accounts UNION ALL SELECT id FROM shared_resources UNION ALL SELECT projectId FROM project_git_auth UNION ALL SELECT id FROM forgejo_settings WHERE ciphertext IS NOT NULL LIMIT 1'));
   const forgejoSettings = () => queryOne<ForgejoSettings>('SELECT dataPath, port, owner FROM forgejo_settings WHERE id=1') ?? null;
   const forgejoOrigin = () => {
     const settings = forgejoSettings();
@@ -98,6 +105,30 @@ export function createStore(path: string) {
   }
   function resourceSecret(row: ResourceRow): [string, string] {
     return JSON.parse(secrets.decrypt(row.ciphertext, JSON.stringify(['shared-resource', row.id]))) as [string, string];
+  }
+  function linkedAccount(projectId: string) {
+    return queryOne<GitAccount>(`SELECT a.id, a.provider, a.origin, a.username FROM git_accounts a
+      JOIN project_accounts l ON l.accountId=a.id WHERE l.projectId=?`, projectId);
+  }
+  function checkSourceIdle(id: string) {
+    if (queryOne(`SELECT 1 FROM build_jobs j JOIN services s ON s.id=j.serviceId
+      WHERE s.projectId=? AND (j.status IN ('queued','running') OR j.staged=1)`, id))
+      throw new HttpError(409, '대기 또는 실행 중인 배포가 있습니다.');
+  }
+  function variableScope(projectId: string, environment: DeployEnvironment, name: string) {
+    return JSON.stringify(['project-env', projectId, environment, name]);
+  }
+  function accountScope(a: GitAccount) { return JSON.stringify(['account', a.id, a.provider, a.origin, a.username]); }
+  function accountCredentials(id: string) {
+    const row = requireRecord(queryOne<GitAccount & { ciphertext: string }>('SELECT * FROM git_accounts WHERE id=?', id));
+    try {
+      return { origin: row.origin, provider: row.provider, username: row.username, token: secrets.decrypt(row.ciphertext, accountScope(row)) };
+    } catch { throw new HttpError(503, 'Git 계정 인증 키를 확인하세요.'); }
+  }
+  function linkAccount(project: Project, id: string) {
+    const account = accountCredentials(id);
+    if (!project.repository || new URL(project.repository).origin !== account.origin) throw new HttpError(400, 'Git 계정과 저장소 서버가 다릅니다.');
+    db.prepare('INSERT INTO project_accounts VALUES (?,?)').run(project.id, id);
   }
   function authScope(project: Pick<Project, 'id' | 'repository'>, auth: GitAuthSummary): string {
     return JSON.stringify([project.id, project.repository, auth.provider, auth.username]);
@@ -128,7 +159,8 @@ export function createStore(path: string) {
     return queryOne<{ commitSha: string }>(`
       SELECT p.commitSha FROM project_deployments p
       WHERE p.projectId=? AND p.environment='test' AND (? IS NULL OR p.commitSha=?)
-        AND p.stepCount=(SELECT count(*) FROM build_jobs WHERE projectDeploymentId=p.id AND status='deployed' AND staged=0)
+        AND p.stepCount=(SELECT count(*) FROM build_jobs WHERE projectDeploymentId=p.id AND status='deployed' AND staged=0
+          AND json_extract(source,'$.repository')=(SELECT repository FROM projects WHERE id=p.projectId))
       ORDER BY p.rowid DESC LIMIT 1
     `, projectId, sha ?? null, sha ?? null)?.commitSha;
   }
@@ -263,13 +295,115 @@ export function createStore(path: string) {
         mcps: queryAll<Omit<McpServer, 'status'>>('SELECT * FROM mcps ORDER BY createdAt DESC, rowid DESC').map(mcp => ({ ...mcp, status: 'unverified' })),
         bindings: queryAll<Binding>('SELECT * FROM bindings ORDER BY createdAt DESC'),
         events: queryAll<Activity>('SELECT * FROM events ORDER BY id DESC LIMIT 30'),
-        buildJobs: queryAll<Omit<BuildJobSummary, 'evidence'> & { evidence: string | null }>("SELECT id, serviceId, commitSha, createdAt, CASE WHEN staged=1 THEN 'running' ELSE status END AS status, active, error, evidence, projectDeploymentId, CASE WHEN active=1 THEN json_extract(release, '$.upstreamPort') END AS hostPort FROM build_jobs ORDER BY rowid").map(withEvidence),
+        buildJobs: queryAll<Omit<BuildJobSummary, 'evidence'> & { evidence: string | null }>(`
+          SELECT j.id, j.serviceId, j.commitSha, j.createdAt, progress.phase, health.status AS health, health.checkedAt,
+                 CASE WHEN j.staged=1 THEN 'running' ELSE j.status END AS status, j.active, j.error, j.evidence,
+                 j.projectDeploymentId, CASE WHEN j.active=1 AND COALESCE(json_extract(j.release, '$.offline'),0)=0 THEN json_extract(j.release, '$.upstreamPort') END AS hostPort
+          FROM build_jobs j LEFT JOIN deployment_progress progress ON progress.jobId=j.id
+          LEFT JOIN runtime_health health ON health.jobId=j.id ORDER BY j.rowid`).map(withEvidence),
         capabilities: { deployment: false, mcpExecution: false, authentication: false }
       };
     },
-    createProject(input: ProjectInput, auth?: GitAuth) { return transaction(() => {
+    enqueueRollback(previousId: string, activeId: string) {
+      return transaction(() => {
+        type Row = { id: string; serviceId: string; commitSha: string; plan: string; release: string; projectDeploymentId: string | null };
+        const failed = () => new HttpError(409, '동일한 설정의 독립 서비스만 복구할 수 있습니다. 진행 중인 작업, 데이터 연결과 배포 설정을 확인하세요.');
+        const active = requireRecord(queryOne<Row>('SELECT * FROM build_jobs WHERE active=1 AND id=?', activeId));
+        const old = requireRecord(queryOne<Row>(`SELECT * FROM build_jobs WHERE serviceId=? AND id=? AND
+          active=0 AND staged=0 AND status='deployed' AND rowid < (SELECT rowid FROM build_jobs WHERE id=?)`,
+          active.serviceId, previousId, activeId));
+        const service = formatService(requireRecord(getService(active.serviceId)));
+        const project = requireRecord(getProject(service.projectId));
+        if (queryOne(`SELECT 1 FROM build_jobs j JOIN services s ON s.id=j.serviceId
+          WHERE s.projectId=? AND (j.status IN ('queued','running') OR j.staged=1)`, project.id)) throw failed();
+        const plan = deploymentPlan(project, service);
+        const compatible = (record: Row) => {
+          const saved = JSON.parse(record.plan) as DeploymentPlan | null;
+          if (!saved || record.projectDeploymentId || saved.execution || !saved.settings || saved.settings.databaseRef ||
+              saved.settings.storageRef || saved.settings.redisRef || saved.settings.migration.length) return false;
+          const contract = (value: DeploymentPlan) => [value.source, value.settings, value.nginxRoute, value.healthCheck,
+            value.run.argv.slice(value.run.argv.indexOf('--restart'), -1), value.language];
+          return isDeepStrictEqual(contract(saved), contract(plan));
+        };
+        if (!compatible(old) || !compatible(active) || queryOne(
+          'SELECT 1 FROM project_variables WHERE projectId=? AND environment=?', project.id, plan.settings!.environment)) throw failed();
+        const { image } = JSON.parse(old.release) as Release;
+        if (!/^sha256:[a-f0-9]{64}$/.test(image)) throw failed();
+        plan.rollback = { image, jobId: previousId, replaces: activeId };
+        const id = randomUUID();
+        db.prepare(`INSERT INTO build_jobs(id,serviceId,commitSha,source,build,createdAt,plan)
+          SELECT ?,serviceId,commitSha,source,build,?,? FROM build_jobs WHERE id=?`)
+          .run(id, new Date().toISOString(), JSON.stringify(plan), previousId);
+        event('rollback.queued', { id, name: service.name });
+        return { id };
+      });
+    },
+    setVariable(projectId: string, environment: DeployEnvironment, name: string, value: unknown) {
+      return transaction(() => {
+        const project = requireRecord(getProject(projectId));
+        checkSourceIdle(projectId);
+        if (!/^APP_[A-Z0-9_]{1,60}$/.test(name)) throw new HttpError(400, 'APP_로 시작하는 대문자, 숫자, 밑줄을 사용하세요.');
+        if (value === null) {
+          db.prepare('DELETE FROM project_variables WHERE projectId=? AND environment=? AND name=?').run(projectId,environment,name);
+        } else {
+          if (typeof value !== 'string' || !value || value.length > 4096 || value.includes('\0')) throw new HttpError(400, '변수 값을 1~4096자로 입력하세요.');
+          const sealed = secrets.encrypt(value,variableScope(projectId,environment,name),!hasSecrets());
+          db.prepare('INSERT OR REPLACE INTO project_variables VALUES (?,?,?,?)').run(projectId,environment,name,sealed);
+        }
+        event('project.variables_changed',{id:projectId,name:project.name+' · '+environment+' · '+name});
+      });
+    },
+    runtimeVariables(projectId: string, environment: DeployEnvironment): Record<string,string> {
+      const rows = db.prepare('SELECT name,ciphertext FROM project_variables WHERE projectId=? AND environment=?')
+        .all(projectId,environment) as {name:string; ciphertext:string}[];
+      return Object.fromEntries(rows.map(row=>[row.name,secrets.decrypt(row.ciphertext,variableScope(projectId,environment,row.name))]));
+    },
+    accountCredentials,
+    listAccounts: () => queryAll<GitAccount>('SELECT id,provider,origin,username FROM git_accounts ORDER BY rowid'),
+    saveAccount(origin: string, auth: GitAuth, existing?: string) {
+      return transaction(() => {
+        const account = { id: existing ?? randomUUID(), provider: auth.provider, username: auth.username, origin };
+        if (existing) {
+          const old = requireRecord(queryOne<GitAccount>('SELECT * FROM git_accounts WHERE id=?', existing));
+          if (accountScope(old) !== accountScope(account)) throw new HttpError(409, '같은 계정의 새 PAT를 입력하세요.');
+        }
+        if (!existing && queryOne('SELECT id FROM git_accounts WHERE origin=? AND username=?', origin, auth.username))
+          throw new HttpError(409, '등록된 계정입니다. PAT 교체를 이용하세요.');
+        const sealed = secrets.encrypt(auth.token, accountScope(account), !hasSecrets());
+        db.prepare('INSERT INTO git_accounts VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET ciphertext=excluded.ciphertext')
+          .run(account.id, account.provider, origin, account.username, sealed);
+        event('git.account_saved', { id: account.id, name: account.username });
+        return account;
+      });
+    },
+    deleteAccount(id: string) {
+      return transaction(() => {
+        if (queryOne('SELECT 1 FROM project_accounts WHERE accountId=?', id)) throw new HttpError(409, '먼저 프로젝트 설정에서 계정 연결을 해제하세요.');
+        const old = requireRecord(queryOne<GitAccount>('SELECT username FROM git_accounts WHERE id=?', id));
+        db.prepare('DELETE FROM git_accounts WHERE id=?').run(id);
+        event('git.account_deleted', { id, name: old.username });
+      });
+    },
+    changeRepository(id: string, repository: string, branch: string, accountId?: string) {
+      return transaction(() => {
+        const old = requireRecord(getProject(id));
+        checkSourceIdle(id);
+        if (old.repository && repository !== old.repository && queryOne('SELECT 1 FROM project_variables WHERE projectId=?',id))
+          throw new HttpError(409, '저장소 변경 전 기존 앱 환경 변수를 제거하세요.');
+        db.prepare('DELETE FROM project_accounts WHERE projectId=?').run(id);
+        db.prepare('DELETE FROM project_git_auth WHERE projectId=?').run(id);
+        db.prepare('UPDATE projects SET repository=?,branch=? WHERE id=?').run(repository, branch, id);
+        const project = { ...old, repository, branch };
+        if (accountId) linkAccount(project, accountId);
+        event('project.repository_changed', project);
+        return projectView(project);
+      });
+    },
+    createProject(input: ProjectInput, auth?: GitAuth, accountId?: string) { return transaction(() => {
       const record = { id: randomUUID(), ...input, createdAt: new Date().toISOString() };
       db.prepare('INSERT INTO projects VALUES (?,?,?,?,?,?,?)').run(record.id, record.name, record.kind, record.repository, record.branch, record.domain, record.createdAt);
+      if (auth && accountId) throw new HttpError(400, 'Git 인증 방식은 하나만 선택하세요.');
+      if (accountId) linkAccount(record, accountId);
       if (auth) saveAuth(record, auth);
       event('project.created', record);
       return projectView(record);
@@ -277,6 +411,7 @@ export function createStore(path: string) {
     setGitAuth(projectId: string, auth: GitAuth | null): GitAuthSummary | null {
       return transaction(() => {
         const project = requireRecord(getProject(projectId));
+        if (linkedAccount(projectId)) throw new HttpError(409, '설정에서 계정 PAT를 교체하거나 프로젝트 설정에서 연결을 해제하세요.');
         if (auth) {
           saveAuth(project, auth);
           event('project.git_auth_saved', project);
@@ -287,6 +422,12 @@ export function createStore(path: string) {
       });
     },
     getGitAuth(projectId: string, repository: string): GitAuth | undefined {
+      const linked = linkedAccount(projectId);
+      if (linked) {
+        if (getProject(projectId)?.repository !== repository || linked.origin !== new URL(repository).origin) return;
+        const { provider, username, token } = accountCredentials(linked.id);
+        return { provider, username, token };
+      }
       const row = queryOne<GitAuthSummary & { ciphertext: string; repository: string }>(`
         SELECT a.provider, a.username, a.ciphertext, p.repository FROM project_git_auth a JOIN projects p
         ON p.id=a.projectId WHERE a.projectId=?`, projectId);
@@ -363,7 +504,7 @@ export function createStore(path: string) {
         .all(projectId) as unknown as (Omit<ProjectDeployment, 'steps' | 'status'> & { stepCount: number })[];
       return groups.map(({ stepCount, ...group }) => {
         const rows = db.prepare(`
-          SELECT build_jobs.id AS jobId, services.name, CASE WHEN build_jobs.staged=1 THEN 'running' ELSE build_jobs.status END AS status, build_jobs.error,
+          SELECT build_jobs.id AS jobId, services.name, (SELECT phase FROM deployment_progress WHERE jobId=build_jobs.id) AS phase, CASE WHEN build_jobs.staged=1 THEN 'running' ELSE build_jobs.status END AS status, build_jobs.error,
                  json_extract(build_jobs.plan, '$.basePath') AS basePath,
                  json_extract(build_jobs.plan, '$.execution.projectIngress.address') AS publicAddress
           FROM build_jobs JOIN services ON services.id=build_jobs.serviceId
@@ -378,8 +519,11 @@ export function createStore(path: string) {
       });
     },
     enqueueProjectDeployment(projectId: string, environment: ProjectDeployEnvironment, sha: string,
-      services: ProjectDeploymentService[], managed: Partial<Record<SharedKind, string>>): string {
+      services: ProjectDeploymentService[], managed: Partial<Record<SharedKind, string>>, expected?: Pick<Project,'repository'|'branch'>): string {
       return transaction(() => {
+        const current = requireRecord(getProject(projectId));
+        if (expected && (current.repository !== expected.repository || current.branch !== expected.branch))
+          throw new HttpError(409, '저장소 또는 브랜치가 변경되었습니다. 배포 계획을 다시 확인하세요.');
         if (environment === 'release' && !testedProjectCommit(projectId, sha)) {
           throw new HttpError(409, '먼저 같은 코드 버전의 프로젝트 테스트 배포를 완료하세요.');
         }
@@ -442,6 +586,47 @@ export function createStore(path: string) {
     runningBuildId(): string | undefined {
       return queryOne<{ id: string }>("SELECT id FROM build_jobs WHERE status='running'")?.id;
     },
+    databasePath: path,
+    retiredContainer(id: string) {
+      return queryOne<{name:string; serviceId:string; container:string; image:string}>(`
+        SELECT s.name, j.serviceId, json_extract(j.release,'$.container') AS container, json_extract(j.release,'$.image') AS image
+        FROM build_jobs j JOIN services s ON j.serviceId=s.id WHERE j.id=? AND j.status='deployed' AND j.active=0 AND j.staged=0
+          AND j.projectDeploymentId IS NULL AND j.plan IS NOT NULL
+          AND json_extract(j.evidence,'$.verifiedAt') IS NULL
+          AND NOT EXISTS (SELECT 1 FROM build_jobs b WHERE b.status IN ('queued','running') OR b.staged=1)
+          AND NOT EXISTS (SELECT 1 FROM build_jobs b WHERE json_extract(b.plan,'$.promotion.jobId')=j.id OR json_extract(b.plan,'$.rollback.jobId')=j.id)
+          AND (SELECT count(*) FROM build_jobs b WHERE b.serviceId=j.serviceId AND b.status='deployed' AND b.rowid>j.rowid)>=2`,id);
+    },
+    cleanupEnabled: () => Boolean(queryOne('SELECT 1 FROM cleanup_policy WHERE enabled=1')),
+    setCleanup(enabled: boolean) {
+      db.prepare('INSERT INTO cleanup_policy(id,enabled) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled').run(Number(enabled));
+    },
+    claimCleanup() {
+      return Boolean(db.prepare('UPDATE cleanup_policy SET lastRun=? WHERE enabled=1 AND lastRun<?').run(Date.now(),Date.now()-86400000).changes);
+    },
+    recordCleanup(result: {removed:number;failed:number;skipped:number}) {
+      event('storage.cleanup',{id:'storage',name:`정리 ${result.removed} · 제외 ${result.skipped} · 실패 ${result.failed}`});
+    },
+    recordHealth(id: string, status: 'ok' | 'failed' | 'unknown') {
+      transaction(() => {
+        const item = queryOne<{ name: string; prior: string | null }>(`SELECT s.name, h.status AS prior FROM build_jobs j
+          JOIN services s ON s.id=j.serviceId LEFT JOIN runtime_health h ON h.jobId=j.id WHERE j.id=? AND j.active=1`, id);
+        if (!item) return;
+        db.prepare('INSERT OR REPLACE INTO runtime_health VALUES (?,?,?)').run(id, status, new Date().toISOString());
+        if (item.prior !== status) event('health.' + status, { id, name: item.name });
+      });
+    },
+    recordPhase(id: string, phase: string) {
+      db.prepare('INSERT OR REPLACE INTO deployment_progress VALUES (?,?,?)').run(id, phase, new Date().toISOString());
+    },
+    logMode() {
+      const policy = queryOne<{ mode: string; untilTime: number | null }>('SELECT mode,untilTime FROM log_policy');
+      return policy && (!policy.untilTime || policy.untilTime > Date.now()) ? policy.mode : 'economy';
+    },
+    setLogMode(mode: unknown) {
+      if (mode !== 'economy' && mode !== 'standard' && mode !== 'debug') throw new HttpError(400, '로그 정책을 선택하세요.');
+      db.prepare('INSERT OR REPLACE INTO log_policy VALUES (1,?,?)').run(mode, mode === 'debug' ? Date.now()+3600000 : null);
+    },
     recordEvidence(id: string, evidence: BuildEvidence): void {
       if (!db.prepare("UPDATE build_jobs SET evidence=? WHERE id=? AND status='running'").run(JSON.stringify(evidence), id).changes) {
         throw new Error('실행 중인 배포를 찾을 수 없습니다.');
@@ -479,9 +664,9 @@ export function createStore(path: string) {
     },
     refreshReleasePorts(releases: Release[]): void {
       transaction(() => {
-        const update = db.prepare("UPDATE build_jobs SET release=json_set(release, '$.upstreamPort', ?) WHERE id=? AND active=1");
+        const update = db.prepare("UPDATE build_jobs SET release=json_set(release, '$.upstreamPort', ?, '$.offline', json(?)) WHERE id=? AND active=1");
         for (const release of releases) {
-          if (!update.run(release.upstreamPort, release.deploymentId).changes) {
+          if (!update.run(release.upstreamPort, JSON.stringify(!!release.offline), release.deploymentId).changes) {
             throw new Error('복구 중 활성 배포가 변경되었습니다.');
           }
         }

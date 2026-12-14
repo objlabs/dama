@@ -147,12 +147,7 @@ if ($Resume -or $RepairStartup) {
 }
 
 $payload = Split-Path $PSScriptRoot -Parent
-if ($Reinstall -and $payload -ne $stateDirectory) {
-    foreach ($name in @('src', 'public', 'scripts', 'test', 'deploy', 'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.base.json', 'tsconfig.browser.json')) {
-        Copy-Item -LiteralPath (Join-Path $payload $name) -Destination $stateDirectory -Recurse -Force
-    }
-}
-if (Test-Path -LiteralPath (Join-Path $payload 'prebuilt/src/server.js')) {
+if (-not $Reinstall -and (Test-Path -LiteralPath (Join-Path $payload 'prebuilt/src/server.js'))) {
     $compiled = Join-Path (Split-Path $PSScriptRoot -Parent) 'prebuilt'
     if ($compiled -ne (Join-Path $stateDirectory 'prebuilt')) {
         Copy-Item -LiteralPath $compiled -Destination $stateDirectory -Recurse -Force
@@ -197,7 +192,7 @@ if ($AwsCredentialsFile -and $AwsCredentialsFile -ne (Join-Path $inputDirectory 
 }
 # Refresh the staged scripts when resuming from a newer checkout.
 $stagedScripts = Join-Path $stateDirectory 'scripts'
-if ($PSScriptRoot -ne $stagedScripts) {
+if (-not $Reinstall -and $PSScriptRoot -ne $stagedScripts) {
     Get-ChildItem -LiteralPath $PSScriptRoot -File | Copy-Item -Destination $stagedScripts -Force
 }
 $acceptTerms = $false
@@ -251,7 +246,11 @@ if ($RepairStartup) {
     Write-Host 'Boot task credentials updated.'
     return
 }
-Start-Transcript -Path (Join-Path $stateDirectory 'install.log') -Append | Out-Null
+$transcriptFile = Join-Path $stateDirectory 'install.log'
+if ((Test-Path -LiteralPath $transcriptFile -PathType Leaf) -and (Get-Item -LiteralPath $transcriptFile).Length -ge 10MB) {
+    Move-Item -LiteralPath $transcriptFile -Destination "$transcriptFile.1" -Force
+}
+Start-Transcript -Path $transcriptFile -Append | Out-Null
 try {
     $restart = $false
     foreach ($feature in @('Microsoft-Windows-Subsystem-Linux', 'VirtualMachinePlatform')) {
@@ -306,7 +305,8 @@ try {
         Remove-Item -LiteralPath $archive
     }
 
-    $linuxSource = ConvertTo-LinuxPath $stateDirectory
+    # Keep the working startup scripts intact until the WSL upgrade succeeds.
+    $linuxSource = if ($Reinstall) { ConvertTo-LinuxPath $payload } else { ConvertTo-LinuxPath $stateDirectory }
     if (-not $Reinstall) {
         Write-Host '[Dama] Preparing systemd'
         Invoke-Wsl -Arguments @('-d', $distribution, '-u', 'root', '--exec', 'bash', "$linuxSource/scripts/setup-wsl.sh", 'prepare')
@@ -325,6 +325,13 @@ try {
         $installArguments += @('certificate', (ConvertTo-LinuxPath $CertDirectory))
     }
     Invoke-Wsl -Arguments $installArguments
+    if ($Reinstall -and $payload -ne $stateDirectory) {
+        $files = @('src', 'public', 'scripts', 'test', 'deploy', 'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.base.json', 'tsconfig.browser.json')
+        if (Test-Path -LiteralPath (Join-Path $payload 'prebuilt/src/server.js')) { $files += 'prebuilt' }
+        foreach ($name in $files) {
+            Copy-Item -LiteralPath (Join-Path $payload $name) -Destination $stateDirectory -Recurse -Force
+        }
+    }
 
     New-Item -ItemType File -Path (Join-Path $stateDirectory 'installed') -Force | Out-Null
     if ($Reinstall) { Enable-ScheduledTask -TaskName $startTask | Out-Null }

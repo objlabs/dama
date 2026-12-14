@@ -133,3 +133,26 @@ test('v3 jobs survive upgrade and only one worker can claim a deployment', async
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('v15 project PAT remains usable through v16 upgrade and rolls back a failed account link', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'dama-v15-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=join(dir,'legacy.sqlite');
+  const original=createStore(path);
+  const repository='https://github.com/org/demo';
+  const item=original.createProject({name:'legacy',kind:'app',repository,branch:'main',domain:''},
+    {provider:'github',username:'existing',token:'legacy-pat'});
+  original.close();
+  const db=new DatabaseSync(path);
+  db.exec(`DROP TABLE project_accounts; DROP TABLE git_accounts; DROP TABLE cleanup_policy; DROP TABLE log_policy;
+    DROP TABLE deployment_progress; DROP TABLE runtime_health; PRAGMA user_version=15;`);
+  db.close();
+  const store=createStore(path);
+  try {
+    assert.equal(store.getGitAuth(item.id,repository)?.token,'legacy-pat');
+    assert.throws(()=>store.changeRepository(item.id,repository,'new','missing'));
+    assert.equal(store.getProject(item.id).branch,'main');
+    assert.equal(store.getGitAuth(item.id,repository)?.token,'legacy-pat');
+    assert.equal(store.cleanupEnabled(),false);
+  } finally { store.close(); }
+});

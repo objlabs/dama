@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { Release, ServiceInput } from '../src/types.js';
 import { createStore } from '../src/store.js';
-import { deployNext, restoreAtStartup } from '../src/deploy-worker.js';
+import { deployNext, restoreAtStartup, sampleHealth } from '../src/deploy-worker.js';
 import { databaseRuntime, listDatabaseConnections, migrationVersion } from '../src/database-connections.js';
 import { allocateHostPort } from '../src/deployment-ports.js';
 import { nginxLocations } from '../src/routing.js';
@@ -102,6 +102,28 @@ test('startup restores project ingress when reinstall retained the older environ
   assert.ok(updatedRoutes.includes('proxy_pass http://127.0.0.1:3100/downloads/$1;'));
   assert.ok(updatedRoutes.includes(nginxLocations([release])));
   assert.equal(store.activeReleases()[0].deploymentId, job.id);
+  const config = { include, upstreams, nginxConfig: join(root, 'nginx.conf'), probeOrigin: 'https://apps.example.test', dashboardPort: 3100 };
+  const docker = join(root, 'docker');
+  const original = await readFile(docker, 'utf8');
+  await writeFile(docker, '#!/bin/sh\nexit 1\n');
+  await assert.rejects(restoreAtStartup(store, config));
+  assert.equal(await readFile(include, 'utf8'), updatedRoutes);
+  await writeFile(docker, original.replace('"Running":true', '"Running":false'));
+  await restoreAtStartup(store, config);
+  assert.equal(store.activeReleases()[0].offline, true);
+  assert.ok(!(await readFile(include, 'utf8')).includes('127.0.0.1:4091'));
+  assert.ok(!(await readFile(upstreams, 'utf8')).includes('127.0.0.1:4091'));
+  assert.equal(store.snapshot().buildJobs[0].hostPort, null);
+  assert.equal(store.snapshot().buildJobs[0].health, 'failed');
+  const nginx = join(root, 'nginx');
+  await writeFile(nginx, '#!/bin/sh\nexit 1\n');
+  await restoreAtStartup(store, config, 'retry');
+  await writeFile(nginx, '#!/bin/sh\nexit 0\n');
+  await writeFile(docker, original);
+  await restoreAtStartup(store, config, 'retry');
+  assert.equal(store.snapshot().buildJobs[0].hostPort, 4091);
+  assert.equal(store.activeReleases()[0].offline, false);
+  assert.equal(await readFile(include, 'utf8'), updatedRoutes);
 });
 
 test('migration uses a separate role and a failure keeps the live route and skips app startup', async t => {
@@ -281,4 +303,105 @@ test('shared resources reuse durable credentials and reject another project or e
     assert.throws(() => store.sharedResourceBinding(early.resource.id, p.id, 'release', 'postgres'), /현재 프로젝트/);
     assert.throws(() => store.remove('projects', p.id), /공용 자원/);
   } finally { store.close(); }
+});
+
+test('live health is separate from deployment history and only transitions append events', async t => {
+  const store = createStore(':memory:');
+  t.after(()=>store.close());
+  const p = store.createProject(project);
+  const app = store.createService(p.id, service);
+  const job = store.enqueueBuild(app.id,commit);
+  assert.throws(()=>store.changeRepository(p.id,'','main'), /배포/);
+  store.claimBuild();
+  store.finishBuild(job.id,{release:fixtureRelease(p.id,job.id,app.routeSegment)});
+  let status=200;
+  let marker=job.id;
+  t.mock.method(globalThis,'fetch',async()=>new Response(null,{status,headers:{'X-Dama-Deployment':marker}}));
+  const poll=()=>sampleHealth(store,'https://example.com');
+  await poll();
+  const count=store.snapshot().events.length;
+  await poll();
+  assert.equal(store.snapshot().events.length,count);
+  status=503;
+  await poll();
+  assert.equal(store.snapshot().buildJobs[0].health,'failed');
+  assert.equal(store.snapshot().buildJobs[0].active,1);
+  marker='another-release';
+  await poll();
+  assert.equal(store.snapshot().buildJobs[0].health,'unknown');
+  marker=job.id;
+  status=200;
+  await poll();
+  assert.equal(store.snapshot().buildJobs[0].health,'ok');
+  assert.equal(store.snapshot().events.length,count+3);
+});
+
+test('rollback queues a pinned image for the same independent service and rejects stateful or stale requests', t => {
+  const store=createStore(':memory:');
+  t.after(()=>store.close());
+  const p=store.createProject(project);
+  const app=store.createService(p.id,{...service,deployment:{portClass:'api',environment:'dev',databaseRef:'',migration:[],portableImage:false}});
+  const deploy=(sha:string)=>{
+    const job=store.enqueueBuild(app.id,sha);
+    store.claimBuild();
+    store.finishBuild(job.id,{release:fixtureRelease(p.id,job.id,app.routeSegment)});
+    return job.id;
+  };
+  const old=deploy(commit), active=deploy('b'.repeat(40));
+  assert.throws(()=>store.enqueueRollback(active,old));
+  store.updateService(app.id,{...service,deployment:{...service.deployment!,databaseRef:'db'}});
+  assert.throws(()=>store.enqueueRollback(old,active));
+  store.updateService(app.id,{...service,deployment:{environment:'dev',portClass:'api',databaseRef:'',migration:[],portableImage:false}});
+  store.enqueueRollback(old,active);
+  assert.throws(()=>store.enqueueRollback(old,active));
+  assert.equal(store.claimBuild()?.plan?.rollback?.image,image);
+  assert.equal(store.activeReleases()[0].deploymentId,active);
+});
+
+test('retired container cleanup rechecks ownership, age, mounts and deployment status before removal', async t => {
+  const {previewCleanup,cleanRetired} = await import('../src/storage.js');
+  const store=createStore(':memory:');
+  const dir=await mkdtemp(join(tmpdir(),'dama-cleanup-'));
+  const original=process.env.PATH;
+  t.after(async()=>{ process.env.PATH=original; store.close(); await rm(dir,{recursive:true,force:true}); });
+  const p=store.createProject(project);
+  const app=store.createService(p.id,service);
+  const deploy=(sha:string)=>{
+    const job=store.enqueueBuild(app.id,sha);
+    store.claimBuild();
+    store.finishBuild(job.id,{release:{...fixtureRelease(p.id,job.id,app.routeSegment),container:'dama-release-'+job.id}});
+    return job.id;
+  };
+  const old=deploy(commit), prior=deploy('b'.repeat(40)), active=deploy('c'.repeat(40));
+  assert.equal(store.retiredContainer(active),undefined);
+  assert.equal(store.retiredContainer(prior),undefined);
+  assert.equal(store.retiredContainer(old)?.serviceId,app.id);
+  assert.equal(store.claimCleanup(),false);
+  store.setCleanup(true);
+  assert.equal(store.claimCleanup(),true);
+  assert.equal(store.claimCleanup(),false);
+  const id='d'.repeat(64);
+  const fake=async(mounts=0,finished='2020-01-01T00:00:00Z',owner=app.id)=>writeFile(join(dir,'docker'),`#!/bin/sh
+case "$2" in
+ ls) echo '${id}';;
+ inspect) echo '/dama-release-${old}|exited|${finished}|${image}|${mounts}|512|${old}|${owner}';;
+ rm) echo "$@" >> '${dir}/calls';;
+ *) exit 1;;
+esac
+`,{mode:0o700});
+  await fake();
+  process.env.PATH=dir;
+  assert.equal((await previewCleanup(store))[0].bytes,512);
+  await fake(1);
+  assert.equal((await cleanRetired(store,[id])).skipped,1);
+  await fake(0,new Date().toISOString());
+  assert.equal((await previewCleanup(store)).length,0);
+  await fake(0,undefined,'other');
+  assert.equal((await previewCleanup(store)).length,0);
+  await fake();
+  const pending=store.enqueueBuild(app.id,'d'.repeat(40));
+  assert.equal((await cleanRetired(store,[id])).skipped,1);
+  store.cancelBuild(pending.id);
+  assert.equal((await cleanRetired(store,[id])).removed,1);
+  assert.equal((await readFile(join(dir,'calls'),'utf8')).trim(),'container rm '+id);
 });

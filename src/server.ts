@@ -2,13 +2,17 @@ import type { IncomingMessage } from 'node:http';
 import type { Store } from './store.js';
 import type { JsonObject, ResourceType, SharedKind } from './types.js';
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { statfs, readFile } from 'node:fs/promises';
 import { chmodSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { createStore } from './store.js';
-import { HttpError, projectInput, mcpInput, bindingInput, serviceInput, commitSha, deployEnvironment, sharedKind } from './validation.js';
+import { cleanRetired, previewCleanup } from './storage.js';
+import { accountRepositories, verifyAccount } from './git-accounts.js';
+import { HttpError, text, projectInput, mcpInput, bindingInput, serviceInput, commitSha, deployEnvironment, sharedKind } from './validation.js';
 import { deploymentPlan } from './deployment-plan.js';
 import { checkGitAuth, gitAuthInput, gitRepository, recentGitCommits } from './git-auth.js';
 import { listDatabaseConnections } from './database-connections.js';
@@ -75,6 +79,30 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
       if (req.headers['sec-fetch-site'] === 'cross-site') throw new HttpError(403, '다른 출처의 요청은 허용하지 않습니다.');
       const route = new URL(req.url ?? '/', local);
       const { pathname: path } = route;
+      if (req.method !== 'GET' && req.method !== 'HEAD' && existsSync('/var/run/dama-upgrade')) {
+        throw new HttpError(503, '업그레이드 확인 중입니다. 잠시 후 다시 시도하세요.');
+      }
+      if (path === '/api/settings/logs') {
+        if (req.method === 'PUT') store.setLogMode((await readJson(req)).mode);
+        if (req.method === 'GET' || req.method === 'PUT') return json(200, { mode: store.logMode(), cleanup: store.cleanupEnabled() });
+      }
+      if (path === '/api/storage/cleanup') {
+        if (req.method === 'GET') return json(200, { items: await previewCleanup(store), enabled: store.cleanupEnabled() });
+        if (req.method === 'PUT' || req.method === 'POST') {
+          const body = await readJson(req);
+          if (body.confirmed !== true) throw new HttpError(400, '정리 대상을 확인하세요.');
+          if (req.method === 'POST') return json(200, await cleanRetired(store,body.ids));
+          if (typeof body.enabled !== 'boolean') throw new HttpError(400, '자동 정리 여부를 선택하세요.');
+          store.setCleanup(body.enabled);
+          return json(200,{enabled:store.cleanupEnabled()});
+        }
+      }
+      if (req.method === 'GET' && path === '/api/storage') {
+        const disk = await statfs(dirname(store.databasePath)).catch(() => null);
+        const docker = await promisify(execFile)('docker', ['system', 'df', '--format', '{{.Type}} · {{.Size}} · {{.Reclaimable}}'],
+          { timeout: 10000, maxBuffer: 8192 }).then(result => result.stdout.trim()).catch(() => null);
+        return json(200, { total: disk && disk.blocks * disk.bsize, available: disk && disk.bavail * disk.bsize, docker });
+      }
       if (req.method === 'GET' && path === '/api/state') return json(200, store.snapshot());
       if (req.method === 'PUT' && path === '/api/settings/deployment-domain') {
         return json(200, { domain: store.setDeploymentDomain((await readJson(req)).domain) });
@@ -127,11 +155,38 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
         return json(200, await shared.provision(sharedResources[1], deployEnvironment(body.environment), sharedKind(body.kind)));
       }
       if (req.method === 'GET' && path === '/api/health') return json(200, { ok: true, mode: 'local-development' });
+      if (path === '/api/git-accounts') {
+        if (req.method === 'GET') return json(200, store.listAccounts());
+        if (req.method === 'POST') return json(201, await verifyAccount(store, await readJson(req)));
+      }
+      const account = path.match(/^\/api\/git-accounts\/([a-f0-9-]+)(\/repositories)?$/);
+      if (account) {
+        if (account[2] && req.method === 'GET') return json(200, await accountRepositories(store, store.accountCredentials(account[1])));
+        if (!account[2] && req.method === 'PUT') return json(200, await verifyAccount(store, await readJson(req), account[1]));
+        if (!account[2] && req.method === 'DELETE') { store.deleteAccount(account[1]); return json(200, { ok: true }); }
+      }
+      const variable = path.match(/^\/api\/projects\/([a-f0-9-]+)\/variables\/(dev|test|release)\/([A-Z0-9_]+)$/);
+      if (variable && (req.method === 'PUT' || req.method === 'DELETE')) {
+        const value = req.method === 'PUT' ? (await readJson(req)).value : null;
+        if (req.method === 'PUT' && typeof value !== 'string') throw new HttpError(400,'환경 변수 값을 입력하세요.');
+        store.setVariable(variable[1], deployEnvironment(variable[2]), variable[3], value);
+        return json(200, {ok:true});
+      }
+      const repositoryLink = path.match(/^\/api\/projects\/([a-f0-9-]+)\/repository$/);
+      if (repositoryLink && req.method === 'PUT') {
+        const body = await readJson(req);
+        const project = store.getProject(repositoryLink[1]);
+        if (typeof body.repository !== 'string') throw new HttpError(400, '변경할 저장소를 지정하세요.');
+        const input = projectInput({ ...project, repository: body.repository, branch: body.branch });
+        if (input.repository) gitRepository(input.repository, store.forgejoOrigin());
+        return json(200, store.changeRepository(project.id, input.repository, input.branch, text(body.accountId, 'Git 계정', 64, true)));
+      }
       if (req.method === 'POST' && path === '/api/projects') {
         const body = await readJson(req);
         const project = projectInput(body);
         const auth = body.gitAuth === undefined ? undefined : gitAuthInput(body.gitAuth, project.repository, store.forgejoOrigin());
-        return json(201, store.createProject(project, auth));
+        if (body.accountId) gitRepository(project.repository, store.forgejoOrigin());
+        return json(201, store.createProject(project, auth, text(body.accountId, 'Git 계정', 64, true)));
       }
       if (req.method === 'POST' && path === '/api/git-auth/check') {
         const body = await readJson(req);
@@ -212,6 +267,7 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
         const body = await readJson(req);
         const environment = projectDeploymentEnvironment(body.environment);
         const sha = commitSha(body.commitSha);
+        const expected = store.getProject(projectId);
         const { services } = await loadProjectDeployment(store, projectId, environment, sha);
         const existing = store.checkProjectDeploymentServices(projectId, services.map(service => service.input));
         const resourceRef = { postgres: 'databaseRef', minio: 'storageRef', redis: 'redisRef' } as const;
@@ -228,7 +284,7 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
           if (stopped.length) await shared.start(environment, stopped);
           for (const kind of kinds) refs[kind] = (await shared.provision(projectId, environment, kind)).id;
         }
-        return json(201, { id: store.enqueueProjectDeployment(projectId, environment, sha, services, refs) });
+        return json(201, { id: store.enqueueProjectDeployment(projectId, environment, sha, services, refs, expected) });
       }
       const services = path.match(/^\/api\/projects\/([\w-]+)\/services$/);
       if (req.method === 'POST' && services) return json(201, store.createService(services[1], serviceInput(await readJson(req))));
@@ -250,6 +306,12 @@ export function createApp(store: Store, shared: ReturnType<typeof createSharedEn
           throw new HttpError(400, '승격할 test 배포를 선택하세요.');
         }
         return json(201, store.enqueueBuild(serviceBuilds[1], commitSha(body.commitSha), body.promoteJobId));
+      }
+      const rollback = path.match(/^\/api\/build-jobs\/([a-f0-9-]{36})\/rollback$/);
+      if (req.method === 'POST' && rollback) {
+        const body = await readJson(req);
+        if (body.confirmed !== true) throw new HttpError(400, '복구할 버전을 확인하세요.');
+        return json(201, store.enqueueRollback(rollback[1], text(body.activeId, '운영 버전', 36)));
       }
       const buildLogs = path.match(/^\/api\/build-jobs\/([a-f0-9-]{36})\/logs$/);
       if (buildLogs && req.method === 'GET') {
