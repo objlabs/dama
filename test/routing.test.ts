@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { projectAddress, nginxConfig } from '../src/routing.js';
+import { parseProjectDeployment } from '../src/project-deployment.js';
 const id = '00000000-0000-4000-8000-000000000001';
 const domain = 'apps.example.test';
 
@@ -50,4 +51,24 @@ test('monorepo services route independently and reuse an existing wildcard certi
   assert.doesNotMatch(config, /letsencrypt/);
   assert.throws(() => nginxConfig({ domain, routes: [], tls: { certificate: '/tmp/a"; return 200;' } }));
   assert.throws(() => nginxConfig({ domain, routes: [{ projectId: id, routeSegment: '../evil', upstreamPort: 3000 }] }));
+});
+
+test('a service can raise its own request size limit from dama.json', () => {
+  const manifest = (extra: object) => JSON.stringify({ version: 1, services: [{ name: 'api', language: 'rust', portClass: 'api', routes: { test: 'test', release: '' }, ...extra }] });
+  const parsed = parseProjectDeployment(manifest({ maxRequestMegabytes: 2048 }));
+  assert.equal(parsed.test[0].input.deployment?.maxRequestMegabytes, 2048);
+  assert.equal(parsed.release[0].input.deployment?.maxRequestMegabytes, 2048);
+  assert.equal(parseProjectDeployment(manifest({})).test[0].input.deployment?.maxRequestMegabytes, undefined);
+  for (const bad of [0, 1.5, 10241, '2g']) assert.throws(() => parseProjectDeployment(manifest({ maxRequestMegabytes: bad })), /최대 요청 크기/);
+
+  const other = '00000000-0000-4000-8000-000000000002';
+  const config = nginxConfig({ domain, routes: [
+    { projectId: id, routeSegment: 'test', upstreamPort: 4998, maxRequestMegabytes: 2048 },
+    { projectId: other, upstreamPort: 3999 }
+  ] });
+  const limited = config.slice(config.indexOf(`location ^~ /${id}/test/`), config.indexOf(`location = /${other}`));
+  assert.match(limited, /client_max_body_size 2048m;\n\s+proxy_request_buffering off;/);
+  assert.equal(config.match(/client_max_body_size/g)?.length, 1);
+  // @ts-expect-error Exercise invalid runtime input even though TypeScript rejects it.
+  assert.throws(() => nginxConfig({ domain, routes: [{ projectId: id, upstreamPort: 4998, maxRequestMegabytes: '1g; return 200' }] }));
 });

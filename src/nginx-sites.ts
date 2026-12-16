@@ -2,7 +2,7 @@ import type { NginxSite } from './types.js';
 import { isIP } from 'node:net';
 import { existsSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
-import { serviceAddress } from './routing.js';
+import { requestBodyLimit, serviceAddress } from './routing.js';
 import { fail, HttpError } from './validation.js';
 import type { Store } from './store.js';
 
@@ -69,7 +69,7 @@ map $dama_service_id $dama_service_upstream {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $dama_site_upgrade;
         proxy_buffering off;
-        proxy_read_timeout 300s;${releasePath ? `
+        proxy_read_timeout 300s;${requestBodyLimit(release?.maxRequestMegabytes)}${releasePath ? `
         proxy_ssl_server_name on;
         proxy_ssl_name ${deploymentHost};
         proxy_ssl_verify on;

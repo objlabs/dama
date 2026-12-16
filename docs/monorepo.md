@@ -32,6 +32,8 @@ sourcePath는 표시와 향후 변경 감지의 기준이며 자동으로 Docker
 
 동일 프로젝트에서는 서비스 이름과 routeSegment가 각각 고유해야 한다. 내부 포트는 서비스 컨테이너별로 분리되므로 같아도 된다. 앱이 실제 UUID 경로에서 요청을 처리해야 하며 설정 변경 후 재빌드/재시작이 필요할 수 있다. 경로 보존·상태 확인 및 같은 origin의 제약은 [도메인·HTTPS](domains-and-tls.md)를 따른다.
 
+요청 본문은 Nginx 기본값인 1MB까지 받는다. 파일 업로드처럼 큰 요청을 받는 서비스는 저장소의 `dama.json` 서비스 항목에 `"maxRequestMegabytes": 2048`처럼 MB 단위 정수(1~10240)를 적는다. Dama는 그 서비스 경로에만 `client_max_body_size`를 넣고, 요청 본문을 디스크에 모으지 않고 바로 앱으로 넘긴다(`proxy_request_buffering off`). 기본 배포 도메인 경로와 그 경로로 연결한 도메인에 적용되며, 프로젝트 루트 도메인(`root`) 연결에는 아직 적용하지 않는다.
+
 Nginx 설정의 routes는 같은 projectId에 여러 routeSegment를 지정할 수 있다. 더 긴 명시적 서비스 접두사가 프로젝트 루트보다 우선한다. 새 설정은 전체 경로 목록을 담아야 한다. 기존 dev/ai 등의 server 블록은 별도 파일로 유지한다.
 
 ## 배포 계획

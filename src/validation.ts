@@ -94,6 +94,9 @@ function imageCommand(input: unknown, label: string): string[] {
   return command;
 }
 
+/** 10 GiB: large release files fit, and a typo cannot remove the limit. */
+export const maxRequestMegabytes = 10240;
+
 function serviceDeployment(value: unknown): ServiceDeployment {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('배포 환경 설정을 확인하세요.');
   const item = value as JsonObject;
@@ -103,6 +106,10 @@ function serviceDeployment(value: unknown): ServiceDeployment {
   if (migration.length && !ref) fail('마이그레이션에 사용할 DB 연결을 지정하세요.');
   if (item.portableImage !== undefined && typeof item.portableImage !== 'boolean') fail('이미지 재사용 설정을 확인하세요.');
   if (item.serveAtRoot !== undefined && typeof item.serveAtRoot !== 'boolean') fail('루트 경로 배포 설정을 확인하세요.');
+  const maxRequest = item.maxRequestMegabytes;
+  if (maxRequest !== undefined && (!Number.isInteger(maxRequest) || (maxRequest as number) < 1 || (maxRequest as number) > maxRequestMegabytes)) {
+    fail(`최대 요청 크기는 1~${maxRequestMegabytes} MB 정수로 지정하세요.`);
+  }
   return {
     portClass: choice(item.portClass, ['web', 'api'], '포트 유형'),
     environment: choice(item.environment, ['dev', 'test', 'release'], '배포 환경'),
@@ -110,7 +117,8 @@ function serviceDeployment(value: unknown): ServiceDeployment {
     ...(item.storageRef ? { storageRef: databaseRef(item.storageRef) } : {}),
     ...(item.redisRef ? { redisRef: databaseRef(item.redisRef) } : {}),
     migration, verification, portableImage: item.portableImage === true,
-    ...(item.serveAtRoot === true ? { serveAtRoot: true } : {})
+    ...(item.serveAtRoot === true ? { serveAtRoot: true } : {}),
+    ...(maxRequest !== undefined ? { maxRequestMegabytes: maxRequest as number } : {})
   };
 }
 

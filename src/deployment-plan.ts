@@ -30,7 +30,8 @@ export function deploymentPlan(project: Project, service: Service): DeploymentPl
     discoverPort: { argv: ['docker', 'port', container, `${port}/tcp`] },
     healthCheck: { path: healthPath, origin: 'http://127.0.0.1:<available-port>', timeoutSeconds: 30,
       ...(!service.healthPath ? { detectPath: true } : {}) },
-    nginxRoute: { projectId: project.id, routeSegment: service.routeSegment, upstreamPort: null },
+    nginxRoute: { projectId: project.id, routeSegment: service.routeSegment, upstreamPort: null,
+      ...(settings.maxRequestMegabytes ? { maxRequestMegabytes: settings.maxRequestMegabytes } : {}) },
     watchPaths: service.watchPaths,
     requirements: [
       'Dockerfile과 빌드 컨텍스트는 체크아웃한 저장소 루트 기준 상대 경로입니다.',

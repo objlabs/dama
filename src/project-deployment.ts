@@ -32,8 +32,8 @@ export function parseProjectDeployment(source: string): Record<ProjectDeployEnvi
   const names = new Set<string>();
   const routes = new Set<string>();
   for (const entry of services) {
-    const { name, routes: routeValues, postgres = false, portClass, migration, verification, ...build } = object(entry,
-      ['name', 'routes', 'postgres', 'portClass', 'migration', 'verification', 'language', 'sourcePath', 'dockerfile', 'buildContext', 'containerPort', 'healthPath'], '서비스');
+    const { name, routes: routeValues, postgres = false, portClass, migration, verification, maxRequestMegabytes, ...build } = object(entry,
+      ['name', 'routes', 'postgres', 'portClass', 'migration', 'verification', 'maxRequestMegabytes', 'language', 'sourcePath', 'dockerfile', 'buildContext', 'containerPort', 'healthPath'], '서비스');
     if (typeof name !== 'string' || typeof postgres !== 'boolean') throw new HttpError(422, 'dama.json의 서비스 이름과 PostgreSQL 설정을 확인하세요.');
     const destinations = object(routeValues, ['test', 'release'], '서비스 주소');
     for (const environment of ['test', 'release'] as const) {
@@ -41,7 +41,7 @@ export function parseProjectDeployment(source: string): Record<ProjectDeployEnvi
       if (typeof routeSegment !== 'string') throw new HttpError(422, 'dama.json에 테스트와 운영의 주소를 모두 지정하세요.');
       const input = serviceInput({
         ...build, name: environment === 'test' ? name + '-test' : name, routeSegment,
-        deployment: { portClass, environment, databaseRef: postgres ? 'postgres' : '', migration,
+        deployment: { portClass, environment, databaseRef: postgres ? 'postgres' : '', migration, maxRequestMegabytes,
           verification: environment === 'test' ? verification : undefined, portableImage: false }
       });
       if (names.has(input.name) || routes.has(input.routeSegment)) throw new HttpError(422, 'dama.json에서 환경별 서비스 이름과 주소가 겹칩니다.');

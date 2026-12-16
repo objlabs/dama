@@ -44,6 +44,8 @@ export interface ServiceDeployment {
   verification?: string[];
   portableImage: boolean;
   serveAtRoot?: boolean;
+  /** Largest request body Nginx forwards, in MiB. Nginx's 1 MiB default applies when unset. */
+  maxRequestMegabytes?: number;
 }
 export interface BuildEvidence {
   image: string;
@@ -73,7 +75,7 @@ export interface Snapshot {
   bindings: Binding[]; events: Activity[]; buildJobs: BuildJobSummary[];
   capabilities: { deployment: boolean; mcpExecution: boolean; authentication: boolean };
 }
-export interface NginxRoute { projectId: string; routeSegment?: string; upstreamPort: number; stripPrefix?: boolean }
+export interface NginxRoute { projectId: string; routeSegment?: string; upstreamPort: number; stripPrefix?: boolean; maxRequestMegabytes?: number }
 export interface NginxManifest { routes: NginxRoute[]; domain?: string; tls?: { certificate?: string; privateKey?: string } }
 export type BuildStatus = 'queued' | 'running' | 'deployed' | 'failed';
 export interface BuildJobSummary {
@@ -112,7 +114,7 @@ export interface ProjectDeploymentPreview {
 }
 export interface Release {
   offline?: boolean;
-  projectId: string; routeSegment: string; upstreamPort: number;
+  projectId: string; routeSegment: string; upstreamPort: number; maxRequestMegabytes?: number;
   deploymentId: string; container: string; healthPath: string; image: string;
   stripPrefix?: boolean;
   upstreamHealthPath?: string;
@@ -148,7 +150,7 @@ export interface DeploymentPlan {
   build: { cwd: 'repository-root'; argv: string[] };
   run: { argv: string[] }; discoverPort: { argv: string[] };
   healthCheck: { path: string; origin: string; timeoutSeconds: number; detectPath?: boolean };
-  nginxRoute: { projectId: string; routeSegment: string; upstreamPort: null };
+  nginxRoute: { projectId: string; routeSegment: string; upstreamPort: null; maxRequestMegabytes?: number };
   watchPaths: string[]; requirements: string[];
   settings?: ServiceDeployment;
   execution?: ComposeExecution;

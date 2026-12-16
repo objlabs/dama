@@ -1,5 +1,5 @@
 import type { Address, NginxManifest } from './types.js';
-import { deploymentDomain, HttpError } from './validation.js';
+import { deploymentDomain, HttpError, maxRequestMegabytes } from './validation.js';
 
 export function configuredDeploymentDomain(): string {
   if (process.env.DAMA_DEPLOYMENT_DOMAIN) return deploymentDomain(process.env.DAMA_DEPLOYMENT_DOMAIN);
@@ -34,6 +34,14 @@ export function serviceAddress(projectId: string, segment = '', domain = ''): Ad
   const basePath = project.basePath + (segment ? `/${segment}` : '');
   return { basePath, defaultUrl: domain ? `https://${domain}${basePath}/` : '' };
 }
+/** Raises Nginx's 1 MiB body limit for a service and streams the body instead of buffering it to disk. */
+export function requestBodyLimit(megabytes: number | undefined): string {
+  if (megabytes === undefined) return '';
+  if (!Number.isInteger(megabytes) || megabytes < 1 || megabytes > maxRequestMegabytes) throw new Error('최대 요청 크기가 올바르지 않습니다.');
+  return `
+        client_max_body_size ${megabytes}m;
+        proxy_request_buffering off;`;
+}
 export function nginxLocations(routes: (NginxManifest['routes'][number] & { deploymentId?: string })[]): string {
   const ids = new Set();
   return routes.map(route => {
@@ -43,6 +51,7 @@ export function nginxLocations(routes: (NginxManifest['routes'][number] & { depl
     const port = route.upstreamPort;
     if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('upstreamPort는 1024~65535 정수여야 합니다.');
     if (route.deploymentId && !uuidPattern.test(route.deploymentId)) throw new Error('배포 ID가 올바르지 않습니다.');
+    const body = requestBodyLimit(route.maxRequestMegabytes);
     const marker = route.deploymentId ? `
         proxy_hide_header X-Dama-Deployment;
         add_header X-Dama-Deployment ${route.deploymentId} always;` : '';
@@ -61,7 +70,7 @@ export function nginxLocations(routes: (NginxManifest['routes'][number] & { depl
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $dama_connection_upgrade;
         proxy_buffering off;
-        proxy_read_timeout 300s;${marker}
+        proxy_read_timeout 300s;${body}${marker}
     }`;
   }).join('\n');
 }
