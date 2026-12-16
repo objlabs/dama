@@ -27,6 +27,11 @@ if [[ "$target" == macos || "$target" == all ]]; then
     node_binary=${MAC_NODE_BINARY:-$(node -p 'process.execPath')}
     node_license=${MAC_NODE_LICENSE:-$(dirname "$(dirname "$node_binary")")/LICENSE}
     [[ -f "$node_license" ]] || { echo 'Set MAC_NODE_LICENSE to the bundled Node.js license file.' >&2; exit 1; }
+    # The package runs on Macs without Homebrew, so Node must link only system libraries.
+    if otool -L "$node_binary" | tail -n +2 | awk '{print $1}' | grep -qv -e '^/usr/lib/' -e '^/System/'; then
+        echo "Set MAC_NODE_BINARY to a standalone Node.js build; $node_binary links non-system libraries." >&2
+        exit 1
+    fi
     arch=$("$node_binary" -p 'process.arch')
     "$node_binary" --experimental-sqlite -e 'new (require("node:sqlite").DatabaseSync)(":memory:").close()'
     root="$work/macos"
@@ -98,7 +103,8 @@ if [[ "$target" == windows || "$target" == all ]]; then
     cp -R deploy/database deploy/forgejo deploy/nginx deploy/systemd deploy/routes.example.json "$stage/payload/deploy/"
     copy_build "$stage/payload/prebuilt"
     if command -v makensis >/dev/null 2>&1; then
-        (cd "$stage" && makensis "-DDAMA_VERSION=$version" setup.nsi)
+        # makensis aborts (std::bad_alloc) on macOS without a UTF-8 locale.
+        (cd "$stage" && LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 makensis "-DDAMA_VERSION=$version" setup.nsi)
     else
         docker run --rm --mount "type=bind,source=$stage,target=/build" -w /build debian:bookworm-slim \
             sh -ec 'apt-get update -qq && apt-get install -y -qq --no-install-recommends nsis >/dev/null && makensis "-DDAMA_VERSION=$1" setup.nsi' sh "$version"
